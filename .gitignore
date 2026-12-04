@@ -2,7 +2,7 @@
 secrets.h
 
 # Arduino build output
-build/
+firmware/**/build/
 *.bin
 *.elf
 *.map

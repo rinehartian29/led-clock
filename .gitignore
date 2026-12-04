@@ -1,0 +1,14 @@
+# Your real keys and passwords (copy secrets.example.h to make it)
+secrets.h
+
+# Arduino build output
+build/
+*.bin
+*.elf
+*.map
+
+# Editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db
+*.bak*

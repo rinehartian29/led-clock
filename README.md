@@ -33,7 +33,7 @@ This repo documents the whole build: the hardware, every firmware version from t
 | WS2812B addressable LED strip | 142 LEDs: 4 digits × 7 segments × 5 LEDs + 2 colon LEDs |
 | 5 V DC power supply | Measured max draw ≈ 2.6 A at full white; 3–6 A supply recommended |
 | 5.5 × 2.1 mm panel-mount DC jack | Polarity checked with a multimeter before wiring (see build log) |
-| 1000 µF capacitor | Across 5 V/GND at the strip input |
+| Brass heat-set inserts + screws | Pressed into the printed housing so the back lid screws into metal threads |
 
 Full wiring, power budget and pinout: [docs/hardware.md](docs/hardware.md)
 

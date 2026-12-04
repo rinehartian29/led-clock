@@ -15,4 +15,4 @@ Problems I actually hit, in roughly the order I hit them.
 | `#define MR 32 ... expected identifier` | My enum used `MR`, which the ESP32's Xtensa headers define as a macro | Renamed to `CORNER_MR` (and the other corners) so they can't collide. |
 | Display got choppy, then unreachable over Wi-Fi until unplugged | Network reconnects blocking the single main loop | LEDs in their own task, Wi-Fi recovery, watchdog; check `/diag` for the restart reason. |
 | Arduino IDE network upload can't find the clock | My network blocks mDNS discovery | Use the clock's own `/update` page with an exported `.bin`. |
-| `/diag` says last restart was "brownout" | 5 V supply dipping | Power issue, not Wi-Fi: check the supply, wiring gauge and the bulk capacitor. |
+| `/diag` says last restart was "brownout" | 5 V supply dipping | Power issue, not Wi-Fi: check the supply and wiring gauge (adding a 1000 µF capacitor across 5 V/GND at the strip input can also help). |

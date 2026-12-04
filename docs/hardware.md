@@ -7,7 +7,7 @@
 | Microcontroller | ESP32 DevKit V1 (ESP-WROOM-32, CP2102 USB-to-serial, USB-C) |
 | LEDs | WS2812B addressable strip, GRB order, 142 LEDs total |
 | Power | 5 V DC adapter, 3–6 A, into a 5.5 × 2.1 mm panel-mount jack |
-| Bulk capacitor | 1000 µF across 5 V/GND at the strip input |
+| Brass heat-set inserts + screws | Pressed into the housing with a soldering iron; hold the back lid on |
 | Data resistor (recommended) | ~330 Ω in series on the data line |
 
 Enclosure (3D-printed housing, inserts, template): see [hardware/enclosure](../hardware/enclosure/).
@@ -36,8 +36,6 @@ Segment names        Wiring order inside each digit (from the wiring test)
 5 V adapter ─► DC jack ─┬─ center (+5 V) ──► strip 5V ──┬── ESP32 VIN*
                         │                               │
                         └─ sleeve (GND) ───► strip GND ─┴── ESP32 GND
-                                         │
-                                    1000 µF cap across 5V/GND
 
 ESP32 GPIO5 (D5) ──[330 Ω]──► strip DIN
 ```

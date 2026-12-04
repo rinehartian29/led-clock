@@ -8,7 +8,6 @@
 | LEDs | WS2812B addressable strip, GRB order, 142 LEDs total |
 | Power | 5 V DC adapter, 3–6 A, into a 5.5 × 2.1 mm panel-mount jack |
 | Brass heat-set inserts + screws | Pressed into the housing with a soldering iron; hold the back lid on |
-| Data resistor (recommended) | ~330 Ω in series on the data line |
 
 Enclosure (3D-printed housing, inserts, template): see [hardware/enclosure](../hardware/enclosure/).
 
@@ -37,7 +36,7 @@ Segment names        Wiring order inside each digit (from the wiring test)
                         │                               │
                         └─ sleeve (GND) ───► strip GND ─┴── ESP32 GND
 
-ESP32 GPIO5 (D5) ──[330 Ω]──► strip DIN
+ESP32 GPIO5 (D5) ─────────► strip DIN
 ```
 
 \* Only connect VIN when USB isn't plugged in. During USB uploads, keep GND connected and let USB power the ESP32.

@@ -27,7 +27,7 @@
  *     writing path) or Melt (crossfade), or None.
  *   - Timers: the digits count down (MM:SS); when it ends the clock flashes.
  *   - WiZ remote: the clock follows your WiZ remote two ways:
- *       1. It signs up for change updates from the 3 WiZ lamps (direct IP,
+ *       1. It signs up for change updates from your WiZ lamps (direct IP,
  *          they push "syncPilot" to UDP port 38900). When a lamp switches to
  *          a WiZ scene you mapped, the clock switches to the look you saved.
  *          Optionally it copies one lamp's color and on/off.
@@ -44,6 +44,19 @@
  *
  * LIGHT PANEL: the clock answers WiZ-style UDP commands on port 38899
  *   (on/off, brightness, color, warm white) like the WiZ lamps.
+ *
+ * LIGHT SETUPS (School / Home): the clock remembers two sets of WiZ lamps,
+ *   up to 6 lamps each, with your own names. Pick the setup on the Remote
+ *   tab of the phone page; each setup keeps its own lamps, learned remote
+ *   buttons and "copy a lamp" choice. "Find lamps" searches the network for
+ *   WiZ lamps (works on a home router; school Wi-Fi blocks it, so type IPs
+ *   there). Lamps found this way are remembered by MAC address, and if one
+ *   goes quiet the clock searches for it again and picks up its new IP.
+ *
+ * REMOTE MONITOR: the Remote tab has a live log of every raw ESP-NOW packet
+ *   the clock hears (sender MAC, signal, bytes, decoded button) and every
+ *   change a lamp reports, so you can see exactly what your remote sends.
+ *   Same log as JSON: http://<clock IP>/remlog
  *
  * PHONE CONTROL PAGE: http://<clock IP>  (tap BOOT to scroll the IP)
  *
@@ -169,6 +182,10 @@ const uint32_t SUPPLY_MILLIAMPS = 6000;
 // --- WiZ lamps the clock listens to (change them on the phone page) ---
 const char* DEFAULT_LAMP_IP[3] = { "", "", "" };   // set each lamp's IP on the phone page
 const char* LAMP_NAME[3]       = { "Desk lamp", "Floor lamp", "Bedside lamp" };
+// Those three are the starting "School" setup. "Home" starts empty: add its lamps on the page.
+const uint8_t MAX_LAMPS = 6;            // lamps per setup
+const uint8_t NUM_SETUPS = 2;
+const char* SETUP_NAME[NUM_SETUPS] = { "School", "Home" };
 
 // --- Reliability ---
 const uint32_t WIFI_RETRY_MS        = 30UL * 1000;
@@ -189,7 +206,8 @@ struct Look {
 struct SceneLook { uint8_t sceneId; uint8_t reserved[3]; Look look; };
 // A learned remote button: what each lamp changed to when the button was pressed
 // (mask bit i = lamp i was recorded; key = that lamp's state fingerprint)
-struct Trigger { uint8_t valid, mask, reserved[2]; uint32_t key[3]; };
+struct Trigger { uint8_t valid, mask, reserved[2]; uint32_t key[6]; };   // key[MAX_LAMPS]
+struct TriggerV1 { uint8_t valid, mask, reserved[2]; uint32_t key[3]; };  // older 3-lamp format (read once to convert)
 
 // Order = "Clock Mode" brightness: Solid off, then 10%, 20% ... 80%
 enum Mode : uint8_t { MODE_SOLID, MODE_SNAKE, MODE_BREATHE, MODE_BREATHE2, MODE_SNAKE2,
@@ -294,18 +312,46 @@ volatile uint32_t beatStepMs = 0;          // when the music last moved to the n
 float musicSm = 0;                         // smoothed music brightness (updated once per frame)
 
 // WiZ lamps + remote
-String   lampIp[3];
-uint32_t lampHeardMs[3] = {0, 0, 0};
-int      lampScene[3]   = {-1, -1, -1};
-uint32_t lampKey[3]     = {0, 0, 0};
+// The ACTIVE setup's lamps (copied in/out of the setup arrays below when you switch).
+// A slot is in use when it has a name or an IP.
+String   lampIp[MAX_LAMPS];
+String   lampName[MAX_LAMPS];
+String   lampMac[MAX_LAMPS];               // filled in when known; used to find a lamp again after its IP changes
+uint32_t lampHeardMs[MAX_LAMPS] = {0};
+int      lampScene[MAX_LAMPS]   = {-1, -1, -1, -1, -1, -1};
+uint32_t lampKey[MAX_LAMPS]     = {0};
+// Both saved setups
+uint8_t  activeSetup = 0;
+String   setupIp[NUM_SETUPS][MAX_LAMPS], setupName[NUM_SETUPS][MAX_LAMPS], setupMac[NUM_SETUPS][MAX_LAMPS];
+int8_t   setupFollow[NUM_SETUPS] = {-1, -1};
+uint32_t lastRegisterMs = 0;               // 0 = register with the lamps right away
+// "Find lamps" (broadcast search; works on home routers, blocked on school Wi-Fi)
+struct FoundLamp { String ip, mac, module; };
+const uint8_t MAX_FOUND = 10;
+FoundLamp found[MAX_FOUND];
+uint8_t  foundN = 0;
+uint32_t scanUntil = 0, scanNextSend = 0;
+bool     scanQuiet = false;                // background search for a lamp that went quiet (not shown on the page)
+uint32_t lastAutoFindMs = 0;
 int8_t   followLamp     = -1;          // -1 off, else copy that lamp's color and on/off
 uint32_t remoteQuietUntil = 0;         // ignore lamp updates right after a remote press
 volatile uint8_t  pendingBtn = 0;
 volatile uint32_t lastSeq = 0;
 volatile uint8_t  lastRemoteMac[6] = {0};
-volatile uint8_t  rawLen = 0;
-volatile uint8_t  rawBytes[12];
-volatile bool     rawPending = false;
+// Raw ESP-NOW packets for the Remote monitor (the receive callback fills this small queue)
+struct RawPkt { uint8_t len; uint8_t mac[6]; int8_t rssi; uint8_t data[24]; };
+const uint8_t RAW_Q = 8;
+volatile RawPkt rawQ[RAW_Q];
+volatile uint8_t rawHead = 0, rawTail = 0;
+// Remote monitor log (newest last), shown on the page
+struct MonEntry { uint32_t ms; String text; };
+const uint8_t MON_N = 30;
+MonEntry monLog[MON_N];
+uint32_t monCount = 0;                     // total entries ever added (the page asks for newer ones)
+void monAdd(const String& t) {
+  MonEntry& e = monLog[monCount % MON_N];
+  e.ms = millis(); e.text = t; monCount++;
+}
 uint8_t  lastBtn = 0;
 uint32_t lastBtnMs = 0;
 uint8_t  remoteMac[6] = {0};
@@ -319,17 +365,18 @@ Trigger triggers[5];                    // learned lamp states for those same bu
 int8_t   learnSlot = -1;                // button being learned, -1 = not learning
 uint32_t learnUntil = 0, learnCloseAt = 0;
 uint8_t  learnMask = 0;
-uint32_t learnKeys[3];
+uint32_t learnKeys[MAX_LAMPS];
 uint8_t  learnResult = 0;               // 0 none, 1 learned, 2 timed out (shown on the page)
 int8_t   lastTrigSlot = -1;
 uint32_t lastTrigMs = 0;
 uint8_t  offAct = 0;                    // all lamps turn off:  0 nothing, 1 clock off, 2 Night look
 uint8_t  onAct  = 0;                    // a lamp comes back on: 0 nothing, 1 clock on
 bool     followDim = true;              // remote brighter/dimmer (lamp brightness changes) also change the clock
-uint32_t lampBase[3] = {0, 0, 0};       // each lamp's fingerprint without brightness
-int      lampDim[3]  = {0, 0, 0};
+uint32_t lampBase[MAX_LAMPS] = {0};     // each lamp's fingerprint without brightness
+int      lampDim[MAX_LAMPS]  = {0};
 uint32_t lastDimMs = 0;
-int8_t   lampOn[3] = {-1, -1, -1};
+int8_t   lampOn[MAX_LAMPS] = {-1, -1, -1, -1, -1, -1};
+Trigger  setupTrig[NUM_SETUPS][5];      // learned remote buttons, per setup (the active one is copied into triggers[])
 const uint32_t LEARN_WAIT_MS = 30000, LEARN_COLLECT_MS = 2500;
 const uint8_t MAX_SCENE_LOOKS = 6;
 SceneLook sceneLooks[MAX_SCENE_LOOKS];
@@ -381,6 +428,187 @@ void markSave() { panelSaveDue = true; panelLastChange = millis(); }
 
 // ---------- settings ----------
 
+// ---------- Light setups (School / Home) ----------
+
+void startLampScan(bool quiet);
+
+bool lampUsed(uint8_t i) { return i < MAX_LAMPS && (lampIp[i].length() || lampName[i].length()); }
+
+uint8_t lampCount() { uint8_t n = 0; for (uint8_t i = 0; i < MAX_LAMPS; i++) if (lampUsed(i)) n++; return n; }
+
+// Forget what we last heard from each lamp (after switching setups or changing a lamp)
+void resetLampState(int8_t only) {          // only = one lamp slot, or -1 for all
+  for (uint8_t i = 0; i < MAX_LAMPS; i++) {
+    if (only >= 0 && i != only) continue;
+    lampHeardMs[i] = 0; lampScene[i] = -1; lampKey[i] = 0;
+    lampBase[i] = 0; lampDim[i] = 0; lampOn[i] = -1; learnKeys[i] = 0;
+  }
+  lastRegisterMs = 0;                       // sign up with the (new) lamps right away
+}
+
+// Copy the active lamps into their setup's saved slots
+void storeActiveSetup() {
+  for (uint8_t i = 0; i < MAX_LAMPS; i++) {
+    setupIp[activeSetup][i] = lampIp[i]; setupName[activeSetup][i] = lampName[i]; setupMac[activeSetup][i] = lampMac[i];
+  }
+  setupFollow[activeSetup] = followLamp;
+  memcpy(setupTrig[activeSetup], triggers, sizeof(triggers));
+}
+
+// Make setup s the active one
+void loadActiveSetup(uint8_t s) {
+  activeSetup = s < NUM_SETUPS ? s : 0;
+  for (uint8_t i = 0; i < MAX_LAMPS; i++) {
+    lampIp[i] = setupIp[activeSetup][i]; lampName[i] = setupName[activeSetup][i]; lampMac[i] = setupMac[activeSetup][i];
+  }
+  followLamp = setupFollow[activeSetup];
+  if (followLamp < -1 || followLamp >= MAX_LAMPS || (followLamp >= 0 && !lampUsed(followLamp))) followLamp = -1;
+  memcpy(triggers, setupTrig[activeSetup], sizeof(triggers));
+  learnSlot = -1;
+  foundN = 0;
+  resetLampState(-1);
+}
+
+void switchSetup(uint8_t s) {
+  if (s >= NUM_SETUPS || s == activeSetup) return;
+  storeActiveSetup();
+  loadActiveSetup(s);
+  Serial.printf("Light setup -> %s (%u lamps)\n", SETUP_NAME[activeSetup], lampCount());
+  if (activeSetup == 1) startLampScan(false);           // Home: look for lamps right away
+}
+
+// Read both setups from flash. The first time this firmware runs, the old 3-lamp
+// settings become the "School" setup, so nothing has to be set up again.
+void loadLampSetups() {
+  memset(setupTrig, 0, sizeof(setupTrig));
+  if (prefs.getBool("lampv2", false)) {
+    char key[12];
+    for (uint8_t s = 0; s < NUM_SETUPS; s++) {
+      for (uint8_t i = 0; i < MAX_LAMPS; i++) {
+        snprintf(key, sizeof(key), "s%uip%u", s, i); setupIp[s][i]   = prefs.getString(key, "");
+        snprintf(key, sizeof(key), "s%unm%u", s, i); setupName[s][i] = prefs.getString(key, "");
+        snprintf(key, sizeof(key), "s%umc%u", s, i); setupMac[s][i]  = prefs.getString(key, "");
+      }
+      snprintf(key, sizeof(key), "s%ufol", s); setupFollow[s] = prefs.getChar(key, -1);
+      snprintf(key, sizeof(key), "s%utrig", s);
+      if (prefs.isKey(key) && prefs.getBytesLength(key) == sizeof(setupTrig[s])) prefs.getBytes(key, setupTrig[s], sizeof(setupTrig[s]));
+    }
+  } else {
+    for (uint8_t s = 0; s < NUM_SETUPS; s++) for (uint8_t i = 0; i < MAX_LAMPS; i++) { setupIp[s][i] = ""; setupName[s][i] = ""; setupMac[s][i] = ""; }
+    for (uint8_t i = 0; i < 3; i++) {
+      setupIp[0][i]   = prefs.getString((String("lamp") + i).c_str(), DEFAULT_LAMP_IP[i]);
+      setupName[0][i] = LAMP_NAME[i];
+    }
+    setupFollow[0] = prefs.getChar("follow", -1); if (setupFollow[0] > 2) setupFollow[0] = -1;
+    setupFollow[1] = -1;
+    TriggerV1 old[5];
+    if (prefs.isKey("trig") && prefs.getBytesLength("trig") == sizeof(old)) {
+      prefs.getBytes("trig", old, sizeof(old));
+      for (uint8_t n = 0; n < 5; n++) {
+        setupTrig[0][n].valid = old[n].valid; setupTrig[0][n].mask = old[n].mask;
+        for (uint8_t i = 0; i < 3; i++) setupTrig[0][n].key[i] = old[n].key[i];
+      }
+    }
+    Serial.println("Lamp settings moved into the \"School\" setup");
+  }
+  loadActiveSetup(prefs.getUChar("setup", 0));
+}
+
+// Lamp names: keep them short and free of characters that would break the page
+String cleanName(String v, uint8_t slot) {
+  String o;
+  for (unsigned i = 0; i < v.length() && o.length() < 20; i++) {
+    char c = v[i];
+    if (c >= 32 && c < 127 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&') o += c;
+  }
+  o.trim();
+  if (!o.length()) o = "Lamp " + String(slot + 1);
+  return o;
+}
+
+int8_t firstFreeLamp() { for (uint8_t i = 0; i < MAX_LAMPS; i++) if (!lampUsed(i)) return i; return -1; }
+
+void removeLamp(uint8_t i) {
+  if (i >= MAX_LAMPS) return;
+  lampIp[i] = ""; lampName[i] = ""; lampMac[i] = "";
+  if (followLamp == i) followLamp = -1;
+  for (uint8_t n = 0; n < 5; n++) triggers[n].mask &= ~(1 << i);
+  resetLampState(i);
+}
+
+// Add a lamp to the first free slot (ip may be empty: you type it in afterwards)
+void addLamp(const String& ip, const String& mac) {
+  int8_t i = firstFreeLamp();
+  if (i < 0) return;
+  lampIp[i] = ip; lampMac[i] = mac; lampName[i] = "Lamp " + String(i + 1);
+  for (uint8_t n = 0; n < 5; n++) triggers[n].mask &= ~(1 << i);   // nothing learned for a new lamp yet
+  resetLampState(i);
+}
+
+// Start a search for WiZ lamps on this network
+void startLampScan(bool quiet) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!quiet) foundN = 0;
+  scanQuiet = quiet;
+  scanUntil = millis() + 3500;
+  scanNextSend = 0;
+}
+
+// Called from loop(): sends the search a few times while it's running
+void lampScanTick() {
+  if (!scanUntil) return;
+  uint32_t now = millis();
+  if ((int32_t)(now - scanUntil) >= 0) { scanUntil = 0; return; }
+  if (scanNextSend && (int32_t)(now - scanNextSend) < 0) return;
+  scanNextSend = now + 1000;
+  char reg[200];
+  snprintf(reg, sizeof(reg),
+           "{\"method\":\"registration\",\"params\":{\"phoneMac\":\"%s\",\"register\":false,\"phoneIp\":\"%s\",\"id\":\"1\"}}",
+           macPlain(), WiFi.localIP().toString().c_str());
+  const char* msgs[2] = { "{\"method\":\"getSystemConfig\",\"params\":{}}", reg };
+  IPAddress targets[2] = { WiFi.broadcastIP(), IPAddress(255, 255, 255, 255) };
+  for (uint8_t t = 0; t < 2; t++) for (uint8_t m = 0; m < 2; m++) { panelUdp.beginPacket(targets[t], PANEL_PORT); panelUdp.print(msgs[m]); panelUdp.endPacket(); }
+}
+
+// A lamp answered (search reply or registration reply)
+void lampReply(const String& s, const String& from) {
+  String mac;
+  int m = s.indexOf("\"mac\":\"");
+  if (m >= 0) { int e = s.indexOf('"', m + 7); if (e > m) mac = s.substring(m + 7, e); }
+  mac.toLowerCase();
+  if (from == WiFi.localIP().toString()) return;   // our own broadcast
+  // a lamp we know by IP: remember its MAC
+  for (uint8_t i = 0; i < MAX_LAMPS; i++)
+    if (lampUsed(i) && lampIp[i] == from && mac.length() && lampMac[i] != mac) { lampMac[i] = mac; markSave(); }
+  if (!mac.length()) return;
+  // a lamp we know by MAC at a new IP (moved after a power outage): update it
+  for (uint8_t i = 0; i < MAX_LAMPS; i++)
+    if (lampUsed(i) && lampMac[i] == mac && lampIp[i] != from) {
+      Serial.printf("%s moved to %s, updated\n", lampName[i].c_str(), from.c_str());
+      lampIp[i] = from; resetLampState(i); markSave();
+    }
+  if (scanQuiet || !scanUntil) return;
+  String mod;
+  int k = s.indexOf("\"moduleName\":\"");
+  if (k >= 0) { int e = s.indexOf('"', k + 14); if (e > k) mod = s.substring(k + 14, e); }
+  for (unsigned c = 0; c < mod.length(); c++) if (!isalnum((unsigned char)mod[c]) && mod[c] != '_' && mod[c] != '-') mod[c] = '_';
+  for (uint8_t f = 0; f < foundN; f++)
+    if (found[f].mac == mac) { if (mod.length()) found[f].module = mod; return; }   // already listed (fill in its model)
+  if (foundN >= MAX_FOUND) return;
+  found[foundN++] = { from, mac, mod };
+  Serial.printf("Found WiZ lamp %s (%s %s)\n", from.c_str(), mac.c_str(), mod.c_str());
+}
+
+// Every minute: if a lamp with a known MAC has gone quiet for 3 minutes, search for it
+void autoFindLamps() {
+  uint32_t now = millis();
+  if (now - lastAutoFindMs < 60000 || scanUntil) return;
+  lastAutoFindMs = now;
+  if (activeSetup == 1) { startLampScan(true); return; }    // Home network allows searching: keep lamp IPs fresh
+  for (uint8_t i = 0; i < MAX_LAMPS; i++)
+    if (lampUsed(i) && lampMac[i].length() && (!lampHeardMs[i] || now - lampHeardMs[i] > 180000)) { startLampScan(true); return; }
+}
+
 void saveSettings() {
   prefs.putBool("on", lightOn);
   prefs.putUInt("rgb", rgbOf(mainColor));
@@ -409,13 +637,23 @@ void saveSettings() {
   prefs.putUChar("dn", dynN); prefs.putUChar("dg", dynGrad); prefs.putUChar("dl", dynLoop); prefs.putUChar("dsp", dynSpeed);
   prefs.putBytes("mpal", musicPal, sizeof(musicPal));
   prefs.putUChar("mn", musicN);
-  for (uint8_t i = 0; i < 3; i++) prefs.putString((String("lamp") + i).c_str(), lampIp[i]);
-  prefs.putChar("follow", followLamp);
+  storeActiveSetup();
+  prefs.putUChar("setup", activeSetup);
+  for (uint8_t s = 0; s < NUM_SETUPS; s++) {
+    char key[12];
+    for (uint8_t i = 0; i < MAX_LAMPS; i++) {
+      snprintf(key, sizeof(key), "s%uip%u", s, i); prefs.putString(key, setupIp[s][i]);
+      snprintf(key, sizeof(key), "s%unm%u", s, i); prefs.putString(key, setupName[s][i]);
+      snprintf(key, sizeof(key), "s%umc%u", s, i); prefs.putString(key, setupMac[s][i]);
+    }
+    snprintf(key, sizeof(key), "s%ufol", s); prefs.putChar(key, setupFollow[s]);
+    snprintf(key, sizeof(key), "s%utrig", s); prefs.putBytes(key, setupTrig[s], sizeof(setupTrig[s]));
+  }
+  prefs.putBool("lampv2", true);
   prefs.putBytes("rmac", remoteMac, 6);
   prefs.putBool("rlock", remoteLocked);
   prefs.putBytes("looks", btnLooks, sizeof(btnLooks));
   prefs.putBytes("slooks", sceneLooks, sizeof(sceneLooks));
-  prefs.putBytes("trig", triggers, sizeof(triggers));
   prefs.putUChar("offa", offAct);
   prefs.putUChar("ona", onAct);
   prefs.putBool("fdim", followDim);
@@ -457,13 +695,11 @@ void loadSettings() {
   dynSpeed = constrain(prefs.getUChar("dsp", 50), 5, 150);
   if (prefs.isKey("mpal")) prefs.getBytes("mpal", musicPal, sizeof(musicPal));
   musicN = constrain(prefs.getUChar("mn", 3), 1, 6);
-  for (uint8_t i = 0; i < 3; i++) lampIp[i] = prefs.getString((String("lamp") + i).c_str(), DEFAULT_LAMP_IP[i]);
-  followLamp = prefs.getChar("follow", -1); if (followLamp < -1 || followLamp > 2) followLamp = -1;
+  loadLampSetups();
   if (prefs.isKey("rmac")) prefs.getBytes("rmac", remoteMac, 6);
   remoteLocked = prefs.getBool("rlock", false);
   if (prefs.isKey("looks") && prefs.getBytesLength("looks") == sizeof(btnLooks)) prefs.getBytes("looks", btnLooks, sizeof(btnLooks));
   if (prefs.isKey("slooks") && prefs.getBytesLength("slooks") == sizeof(sceneLooks)) prefs.getBytes("slooks", sceneLooks, sizeof(sceneLooks));
-  if (prefs.isKey("trig") && prefs.getBytesLength("trig") == sizeof(triggers)) prefs.getBytes("trig", triggers, sizeof(triggers));
   bool oldOffWith = prefs.getBool("offw", false);          // the earlier single on/off switch
   offAct = prefs.getUChar("offa", oldOffWith ? 1 : 0); if (offAct > 2) offAct = 0;
   onAct  = prefs.getUChar("ona",  oldOffWith ? 1 : 0); if (onAct > 1) onAct = 0;
@@ -1000,11 +1236,25 @@ void applySetting(const String& k, const String& v) {
   else if (k == "dspeed") { dynSpeed = constrain(iv, 5, 150); }
   else if (k == "mpal")   { uint8_t n = parsePalette(v, musicPal); if (n) musicN = n; }
   // WiZ lamps and remote
-  else if (k.length() == 2 && k[0] == 'l' && k[1] >= '0' && k[1] <= '2') {
+  else if (k.length() == 2 && k[0] == 'l' && k[1] >= '0' && k[1] < '0' + MAX_LAMPS) {     // lamp IP
+    uint8_t i = k[1] - '0';
     IPAddress a; String ip = v; ip.trim();
-    if (ip.length() == 0 || a.fromString(ip)) { lampIp[k[1] - '0'] = ip; lampScene[k[1] - '0'] = -1; }
+    if (ip.length() == 0 || a.fromString(ip)) {
+      if (ip != lampIp[i]) { lampIp[i] = ip; lampMac[i] = ""; resetLampState(i); }
+      if (!lampName[i].length()) lampName[i] = cleanName("", i);
+    }
   }
-  else if (k == "follow") { followLamp = constrain(iv, -1, 2); }
+  else if (k.length() == 3 && k[0] == 'l' && k[1] == 'n' && k[2] >= '0' && k[2] < '0' + MAX_LAMPS) {  // lamp name
+    lampName[k[2] - '0'] = cleanName(v, k[2] - '0');
+  }
+  else if (k == "setup")   { switchSetup(constrain(iv, 0, NUM_SETUPS - 1)); }
+  else if (k == "rmlamp")  { if (iv >= 0 && iv < MAX_LAMPS) removeLamp(iv); }
+  else if (k == "newlamp") { addLamp("", ""); }
+  else if (k == "addlamp") {                     // add a lamp from the search results (v = its IP)
+    for (uint8_t f = 0; f < foundN; f++) if (found[f].ip == v) { addLamp(found[f].ip, found[f].mac); break; }
+  }
+  else if (k == "scan")    { startLampScan(false); }
+  else if (k == "follow") { followLamp = constrain(iv, -1, MAX_LAMPS - 1); if (followLamp >= 0 && !lampUsed(followLamp)) followLamp = -1; }
   else if (k == "savelook")  { if (iv >= 0 && iv < 5) btnLooks[iv] = captureLook(); }
   else if (k == "clearlook") { if (iv >= 0 && iv < 5) { btnLooks[iv].valid = 0; triggers[iv].valid = 0; } }
   else if (k == "learn") {                     // save the current look to button iv, then learn its lamp states
@@ -1307,7 +1557,8 @@ void handlePanel() {
       beatLvl = constrain(lvl, 0, 100); beatAtMs = millis();
       if (step) { beatIdx = beatIdx + 1; beatStepMs = millis(); }
     }
-    // anything else (e.g. the lamps answering our registration) is ignored
+    else if (s.indexOf("\"result\"") >= 0 && s.indexOf("\"mac\"") >= 0) lampReply(s, panelUdp.remoteIP().toString());
+    // anything else is ignored
   }
   if (panelSaveDue && millis() - panelLastChange > 1500) {
     panelSaveDue = false;
@@ -1319,15 +1570,14 @@ void handlePanel() {
 
 // Ask each lamp to push its changes to us (lamps forget after a while, so repeat)
 void registerLamps() {
-  static uint32_t last = 0;
-  if (last && millis() - last < 30000) return;
-  last = millis();
+  if (lastRegisterMs && millis() - lastRegisterMs < 30000) return;
+  lastRegisterMs = millis();
   if (WiFi.status() != WL_CONNECTED) return;
   char msg[200];
   snprintf(msg, sizeof(msg),
            "{\"method\":\"registration\",\"params\":{\"phoneMac\":\"%s\",\"register\":true,\"phoneIp\":\"%s\",\"id\":\"1\"}}",
            macPlain(), WiFi.localIP().toString().c_str());
-  for (uint8_t i = 0; i < 3; i++) {
+  for (uint8_t i = 0; i < MAX_LAMPS; i++) {
     IPAddress a;
     if (lampIp[i].length() && a.fromString(lampIp[i])) {
       panelUdp.beginPacket(a, PANEL_PORT);
@@ -1347,7 +1597,7 @@ void handleLamps() {
     String s(buf);
     String from = lampUdp.remoteIP().toString();
     int idx = -1;
-    for (uint8_t i = 0; i < 3; i++) if (lampIp[i] == from) idx = i;
+    for (uint8_t i = 0; i < MAX_LAMPS; i++) if (lampIp[i].length() && lampIp[i] == from) idx = i;
     if (idx < 0 || s.indexOf("syncPilot") < 0) continue;
     lampHeardMs[idx] = millis();
 
@@ -1370,15 +1620,24 @@ void handleLamps() {
     int dimDelta = dim - lampDim[idx];
     lampBase[idx] = base; lampDim[idx] = dim;
     lampScene[idx] = scene; lampKey[idx] = key;
+    if (changed) {                                    // Remote monitor: what the lamp now reports
+      int ps = s.indexOf("\"params\":");
+      String pr = ps >= 0 ? s.substring(ps + 9) : s;
+      pr.replace("\"mac\":\"" + lampMac[idx] + "\",", "");
+      pr.trim();
+      if (pr.length() && pr[pr.length() - 1] == '}') pr = pr.substring(0, pr.length() - 1);   // drop the outer message's closing brace
+      if (pr.length() > 170) pr = pr.substring(0, 170) + "...";
+      monAdd("Lamp " + lampName[idx] + " (" + from + "): " + pr);
+    }
     if (!changed || firstReport) { if (hasState) lampOn[idx] = on ? 1 : 0; continue; }
     uint32_t now = millis();
 
     // on/off with the lamps
     if (hasState) {
       bool wasAllOff = true, allOff = true;
-      for (uint8_t i = 0; i < 3; i++) if (lampOn[i] == 1) wasAllOff = false;
+      for (uint8_t i = 0; i < MAX_LAMPS; i++) if (lampOn[i] == 1) wasAllOff = false;
       lampOn[idx] = on ? 1 : 0;
-      for (uint8_t i = 0; i < 3; i++) if (lampOn[i] == 1) allOff = false;
+      for (uint8_t i = 0; i < MAX_LAMPS; i++) if (lampOn[i] == 1) allOff = false;
       if (learnSlot < 0) {
         if (allOff && !wasAllOff) {
           if (offAct == 1 && lightOn) { lightOn = false; reportLight = true; markSave(); Serial.println("All lamps off -> clock off"); }
@@ -1429,7 +1688,7 @@ void handleLamps() {
       for (uint8_t i = 0; i < MAX_SCENE_LOOKS; i++)
         if (sceneLooks[i].look.valid && sceneLooks[i].sceneId == scene) {
           applyLook(sceneLooks[i].look);
-          Serial.printf("%s switched to WiZ scene %d -> clock look\n", LAMP_NAME[idx], scene);
+          Serial.printf("%s switched to WiZ scene %d -> clock look\n", lampName[idx].c_str(), scene);
           break;
         }
     }
@@ -1451,7 +1710,7 @@ void learnTick() {
   if (learnCloseAt && (int32_t)(now - learnCloseAt) >= 0) {
     Trigger& T = triggers[learnSlot];
     T.valid = 1; T.mask = learnMask;
-    for (uint8_t i = 0; i < 3; i++) T.key[i] = learnKeys[i];
+    for (uint8_t i = 0; i < MAX_LAMPS; i++) T.key[i] = learnKeys[i];
     Serial.printf("Learned remote button %d (lamps mask %u)\n", learnSlot < 4 ? learnSlot + 1 : 0, learnMask);
     lastTrigSlot = learnSlot; lastTrigMs = now;     // don't re-trigger from the same press
     learnSlot = -1; learnResult = 1;
@@ -1478,9 +1737,15 @@ const char* remoteButtonName(uint8_t b) {
 }
 
 void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-  rawLen = len > 12 ? 12 : len;                       // keep the first bytes for the Serial log
-  for (uint8_t i = 0; i < rawLen; i++) rawBytes[i] = data[i];
-  rawPending = true;
+  uint8_t next = (rawHead + 1) % RAW_Q;               // queue a copy for the Remote monitor
+  if (next != rawTail) {
+    volatile RawPkt& q = rawQ[rawHead];
+    q.len = len > 24 ? 24 : len;
+    for (uint8_t i = 0; i < q.len; i++) q.data[i] = data[i];
+    for (uint8_t i = 0; i < 6; i++) q.mac[i] = info->src_addr[i];
+    q.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
+    rawHead = next;
+  }
   if (len < 9 || data[5] != 0x32 || (data[0] != 0x91 && data[0] != 0x81)) return;
   if (remoteLocked && memcmp(info->src_addr, remoteMac, 6) != 0) return;
   uint32_t seq = data[1] | (uint32_t)data[2] << 8 | (uint32_t)data[3] << 16 | (uint32_t)data[4] << 24;
@@ -1498,11 +1763,23 @@ void startEspNow() {
 }
 
 void handleRemote() {
-  if (rawPending) {
-    rawPending = false;
-    Serial.print("ESP-NOW packet:");
-    for (uint8_t i = 0; i < rawLen; i++) Serial.printf(" %02X", rawBytes[i]);
-    Serial.println();
+  while (rawTail != rawHead) {                      // log raw packets (Serial + Remote monitor)
+    volatile RawPkt& q = rawQ[rawTail];
+    char line[200];
+    int n = snprintf(line, sizeof(line), "ESP-NOW %02X:%02X:%02X:%02X:%02X:%02X %ddBm |",
+                     q.mac[0], q.mac[1], q.mac[2], q.mac[3], q.mac[4], q.mac[5], q.rssi);
+    for (uint8_t i = 0; i < q.len && n < (int)sizeof(line) - 4; i++) n += snprintf(line + n, sizeof(line) - n, " %02X", q.data[i]);
+    String t(line);
+    if (q.len >= 9 && q.data[5] == 0x32 && (q.data[0] == 0x91 || q.data[0] == 0x81)) {
+      uint32_t seq = q.data[1] | (uint32_t)q.data[2] << 8 | (uint32_t)q.data[3] << 16 | (uint32_t)q.data[4] << 24;
+      static uint32_t lastLoggedSeq = 0xFFFFFFFF;
+      t += " -> button " + String(remoteButtonName(q.data[6])) + " (code " + String(q.data[6]) + "), seq " + String(seq) +
+           ", battery " + String(q.data[8]) + "%" + (seq == lastLoggedSeq ? " (repeat)" : "");
+      lastLoggedSeq = seq;
+    } else t += " -> not a WiZ remote packet";
+    Serial.println(t);
+    monAdd(t);
+    rawTail = (rawTail + 1) % RAW_Q;
   }
   if (!pendingBtn) return;
   uint8_t b = pendingBtn; pendingBtn = 0;
@@ -1762,15 +2039,24 @@ details summary{cursor:pointer}
  </div>
  <div class="card">
   <span class="lbl">WiZ lamps</span>
-  <div class="mut">The clock gets change updates from these lamps. If one moves to a new IP after an outage, type the new one.</div>
+  <div class="seg" id="setupseg" style="margin:6px 0 8px"><button data-su="0">School</button><button data-su="1">Home</button></div>
+  <div class="mut">Each setup remembers its own lamps (up to 6) and learned remote buttons. Tap a name to rename it. If a lamp moves to a new IP after an outage, type the new one, or tap Find lamps on a home network.</div>
   <div id="lamps"></div>
-  <div class="lrow"><span>Copy a lamp's color and on/off</span><select class="in" id="follow"><option value="-1">Off</option><option value="0">Desk lamp</option><option value="1">Floor lamp</option><option value="2">Bedside lamp</option></select></div>
+  <div class="btns" style="margin-top:8px"><button class="bt" id="newlamp">Add lamp</button><button class="bt" id="scanbtn">Find lamps</button></div>
+  <div id="found"></div>
+  <div class="lrow"><span>Copy a lamp's color and on/off</span><select class="in" id="follow"><option value="-1">Off</option></select></div>
  </div>
  <div class="card">
   <span class="lbl">WiZ scenes</span>
   <div class="mut">When a lamp switches to this WiZ scene, the clock switches to its current look.</div>
   <div class="row" style="flex-wrap:nowrap"><select class="in" id="scsel" style="flex:1"></select><button class="bt pri" id="scsave">Save</button></div>
   <div class="btns" id="sclist"></div>
+ </div>
+ <div class="card">
+  <span class="lbl">Remote monitor</span>
+  <div class="mut">Turn on Live, then press buttons on your WiZ remote. You'll see the raw packet the remote sends (sender, signal, bytes, decoded button) and what each lamp reports back. If nothing from ESP-NOW shows up, the remote is on a different Wi-Fi channel than the clock; lamp lines still work.</div>
+  <div class="btns" style="margin:8px 0"><button class="bt" id="monlive">Live: off</button><button class="bt" id="monclr">Clear</button></div>
+  <div id="monlog" style="font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;max-height:280px;overflow:auto;background:rgba(0,0,0,.35);border:1px solid var(--edge);border-radius:12px;padding:8px 10px;white-space:pre-wrap;word-break:break-all">Nothing yet.</div>
  </div>
 </section>
 
@@ -1790,7 +2076,7 @@ details summary{cursor:pointer}
 const $=id=>document.getElementById(id);
 let S={on:1,color:'ff3c00',bri:50,mode:0,speed:128,c2:'0040ff',c2auto:1,shade:90,mac:'',ip:'',google:'',
  pd:0,dc:['ff3c00','ff3c00','00c8ff','00c8ff'],colon:'ffffff',h24:0,lead:0,blink:1,ndon:0,ndf:1380,ndt:420,ndl:10,trans:1,afx:1,timer:0,
- dpal:['ff3a3a','ff8a00'],mpal:['ff3ef0','29f0ff','ffd23f'],lamps:[],follow:-1,looks:[0,0,0,0,0],trig:[0,0,0,0,0],learn:-1,lstage:0,lres:0,offact:0,onact:0,fdim:1,offred:1,lkd:[{},{},{},{},{}],scenes:[],rbtn:0,rago:-1,rmac:'',rlock:0,espnow:0};
+ dpal:['ff3a3a','ff8a00'],mpal:['ff3ef0','29f0ff','ffd23f'],lamps:[],found:[],scan:0,scanned:0,setup:0,follow:-1,looks:[0,0,0,0,0],trig:[0,0,0,0,0],learn:-1,lstage:0,lres:0,offact:0,onact:0,fdim:1,offred:1,lkd:[{},{},{},{},{}],scenes:[],rbtn:0,rago:-1,rmac:'',rlock:0,espnow:0};
 let lastTouch=0, online=true;
 
 // ---- tabs (remembered on this phone) ----
@@ -1822,11 +2108,11 @@ let pending={},timer=null;
 function send(params,now){Object.assign(pending,params);lastTouch=Date.now();if(timer)return;timer=setTimeout(flush,now?0:250);}
 function flush(){
  timer=null;const q=new URLSearchParams(pending).toString();pending={};
- fetch('/set?'+q).then(r=>r.json()).then(st=>{online=true;if(Date.now()-lastTouch>900)apply(st);else{Object.assign(S,{mac:st.mac,ip:st.ip,google:st.google,looks:st.looks,trig:st.trig,learn:st.learn,lstage:st.lstage,lres:st.lres,scenes:st.scenes,timer:st.timer});status();drawExtra();}})
+ fetch('/set?'+q).then(r=>r.json()).then(st=>{online=true;if(Date.now()-lastTouch>900)apply(st);else{Object.assign(S,{mac:st.mac,ip:st.ip,google:st.google,looks:st.looks,trig:st.trig,learn:st.learn,lstage:st.lstage,lres:st.lres,scenes:st.scenes,timer:st.timer,setup:st.setup,lamps:st.lamps,found:st.found,scan:st.scan,follow:st.follow});status();drawExtra();}})
   .catch(()=>{online=false;status();});
 }
 function poll(){if(Date.now()-lastTouch<2000||timer)return;fetch('/state').then(r=>r.json()).then(st=>{online=true;apply(st);}).catch(()=>{online=false;status();});}
-function apply(st){Object.assign(S,st);draw();}
+function apply(st){if(S.scan&&!st.scan)S.scanned=1;Object.assign(S,st);draw();}
 
 // ---- modes ----
 const MODES=[['Solid','Clock Mode off','solid'],['Snake','Clock Mode 10%','snake'],['Breathe','Clock Mode 20%','breathe'],['Two-color breathe','Clock Mode 30%','breathe'],['Two-color snake','Clock Mode 40%','snake'],
@@ -1956,6 +2242,18 @@ const wizName=id=>(WIZ.find(w=>w[1]==id)||['Scene '+id])[0];
 WIZ.forEach(([n,id])=>{const o=document.createElement('option');o.value=id;o.textContent=n+' ('+id+')';$('scsel').appendChild(o);});
 $('scsave').onclick=()=>{const id=+$('scsel').value;send({scenelook:id},1);if(!S.scenes.includes(id))S.scenes.push(id);drawExtra();};
 $('follow').onchange=e=>{S.follow=+e.target.value;send({follow:S.follow},1);};
+document.querySelectorAll('[data-su]').forEach(b=>b.onclick=()=>{S.setup=+b.dataset.su;S.lamps=[];S.found=[];send({setup:S.setup},1);drawExtra();});
+$('newlamp').onclick=()=>send({newlamp:1},1);
+// ---- Remote monitor ----
+let monOn=false,monAfter=0,monTimer=null,monRows=[];
+function monDraw(){const el=$('monlog');el.textContent=monRows.length?monRows.join('\n'):'Nothing yet.';el.scrollTop=el.scrollHeight;}
+function monPoll(){fetch('/remlog?after='+monAfter).then(r=>r.json()).then(d=>{if(d.n<monAfter)monAfter=0;
+ d.e.forEach(e=>{const t=new Date(Date.now()-e.ago*1000);monRows.push(t.toLocaleTimeString()+'  '+e.t);});
+ monAfter=d.n;if(monRows.length>200)monRows=monRows.slice(-200);if(d.e.length)monDraw();}).catch(()=>{});}
+$('monlive').onclick=()=>{monOn=!monOn;$('monlive').textContent='Live: '+(monOn?'on':'off');$('monlive').classList.toggle('pri',monOn);
+ clearInterval(monTimer);if(monOn){monPoll();monTimer=setInterval(monPoll,1000);}};
+$('monclr').onclick=()=>{monRows=[];monDraw();};
+$('scanbtn').onclick=()=>{S.scan=1;S.found=[];send({scan:1},1);drawExtra();setTimeout(()=>fetch('/state').then(r=>r.json()).then(apply),4000);};
 const BTN={1:'On',2:'Off',3:'Night',8:'Dimmer',9:'Brighter',16:'1',17:'2',18:'3',19:'4'};
 function fmtAgo(s){return s<60?s+'s ago':s<3600?Math.floor(s/60)+' min ago':Math.floor(s/3600)+' h ago';}
 
@@ -1985,14 +2283,28 @@ function drawExtra(){
  if(document.activeElement!==$('onact'))$('onact').value=S.onact;
  $('learnmsg').textContent=S.lres==2?'The lamps didn\'t change within 30 seconds. If they were already showing that preset, press a different button first, then tap Learn again.':'';
  const heard=S.lamps.filter(l=>l.ago>=0&&l.ago<120).length;
- $('rstat').textContent=S.rbtn?'Last direct press: '+(BTN[S.rbtn]||'code '+S.rbtn):heard+' of 3 lamps connected';
+ $('rstat').textContent=S.rbtn?'Last direct press: '+(BTN[S.rbtn]||'code '+S.rbtn):heard+' of '+S.lamps.length+' lamps connected ('+(['School','Home'][S.setup]||'')+')';
  $('rlockt').textContent=!S.espnow?'Listening is off':S.rlock?'Only listening to '+S.rmac:(S.rmac?'Last remote: '+S.rmac:'Nothing heard yet');
  $('rlock').textContent=S.rlock?'Any remote':'Only this remote';$('rlock').disabled=!S.rlock&&!S.rmac;
- const L=$('lamps');if(L.children.length!==S.lamps.length){L.innerHTML='';S.lamps.forEach((lp,i)=>{const r=document.createElement('div');r.className='lrow';
-  r.innerHTML='<span style="min-width:96px">'+['Desk lamp','Floor lamp','Bedside lamp'][i]+'<br><span class="mut" id="lh'+i+'"></span></span><input class="in num" id="lip'+i+'" style="flex:1;max-width:170px" inputmode="decimal" aria-label="'+['Desk lamp','Floor lamp','Bedside lamp'][i]+' IP address">';L.appendChild(r);
-  $('lip'+i).onchange=e=>send({['l'+i]:e.target.value.trim()},1);});}
- S.lamps.forEach((lp,i)=>{if(document.activeElement!==$('lip'+i))$('lip'+i).value=lp.ip;$('lh'+i).textContent=lp.ago<0?'not heard yet':'heard '+fmtAgo(lp.ago);});
- if(document.activeElement!==$('follow'))$('follow').value=S.follow;
+ document.querySelectorAll('[data-su]').forEach(b=>b.classList.toggle('on',+b.dataset.su===S.setup));
+ const L=$('lamps'),lkey=S.setup+':'+S.lamps.map(l=>l.i).join(',');
+ if(L.dataset.k!==lkey){L.dataset.k=lkey;L.innerHTML='';S.lamps.forEach(lp=>{const i=lp.i,r=document.createElement('div');r.className='lrow';
+  r.innerHTML='<span style="flex:1;min-width:0"><input class="in" id="lnm'+i+'" maxlength="20" style="width:100%;font-weight:600" aria-label="Lamp name"><br><span class="mut" id="lh'+i+'"></span></span>'+
+   '<input class="in num" id="lip'+i+'" style="flex:1;max-width:150px" inputmode="decimal" placeholder="IP address" aria-label="Lamp IP address">'+
+   '<button class="bt" id="lrm'+i+'" aria-label="Remove lamp">×</button>';L.appendChild(r);
+  $('lnm'+i).onchange=e=>send({['ln'+i]:e.target.value.trim()},1);
+  $('lip'+i).onchange=e=>send({['l'+i]:e.target.value.trim()},1);
+  $('lrm'+i).onclick=()=>{if(confirm('Remove '+$('lnm'+i).value+' from the '+(['School','Home'][S.setup])+' setup?'))send({rmlamp:i},1);};});}
+ S.lamps.forEach(lp=>{const i=lp.i;if(document.activeElement!==$('lnm'+i))$('lnm'+i).value=lp.name;if(document.activeElement!==$('lip'+i))$('lip'+i).value=lp.ip;
+  $('lh'+i).textContent=(lp.ago<0?'not heard yet':'heard '+fmtAgo(lp.ago))+(lp.mac?' · '+lp.mac.toUpperCase().match(/../g).join(':'):'');});
+ if(!S.lamps.length)L.innerHTML='<div class="mut" style="padding:8px 0">No lamps in this setup yet. Tap Find lamps or Add lamp.</div>',L.dataset.k='';
+ $('newlamp').disabled=S.lamps.length>=6;$('scanbtn').disabled=!!S.scan;$('scanbtn').textContent=S.scan?'Searching…':'Find lamps';
+ const F=$('found');F.innerHTML='';(S.found||[]).forEach(f=>{const r=document.createElement('div');r.className='lrow';
+  r.innerHTML='<span>WiZ lamp '+f.ip+'<br><span class="mut">'+(f.mod||'')+' · '+f.mac.toUpperCase().match(/../g).join(':')+'</span></span><button class="bt pri">Add</button>';
+  r.querySelector('button').onclick=()=>send({addlamp:f.ip},1);F.appendChild(r);});
+ if(!S.scan&&S.scanned&&!(S.found||[]).length)F.innerHTML='<div class="mut" style="padding:8px 0">No new lamps answered. On school Wi-Fi the search is blocked, so type the IP instead.</div>';
+ const fo=$('follow'),fk=S.lamps.map(l=>l.i+l.name).join('|');if(fo.dataset.k!==fk){fo.dataset.k=fk;fo.innerHTML='<option value="-1">Off</option>'+S.lamps.map(l=>'<option value="'+l.i+'">'+l.name+'</option>').join('');}
+ if(document.activeElement!==fo)fo.value=S.follow;
  $('sclist').innerHTML='';S.scenes.forEach(id=>{const b=document.createElement('button');b.className='bt has';b.textContent=wizName(id)+' ×';b.setAttribute('aria-label','Remove '+wizName(id));b.onclick=()=>{send({rmscene:id},1);S.scenes=S.scenes.filter(x=>x!==id);drawExtra();};$('sclist').appendChild(b);});
 }
 
@@ -2057,11 +2369,25 @@ void sendState() {
   j += "\"timer\":" + String(te && (int32_t)(te - now) > 0 ? (te - now + 999) / 1000 : 0) + ",";
   j += "\"dpal\":" + pal(dynPal, dynN) + ",\"dgrad\":" + String(dynGrad) + ",\"dloop\":" + String(dynLoop) + ",\"dspeed\":" + String(dynSpeed) + ",";
   j += "\"mpal\":" + pal(musicPal, musicN) + ",";
-  j += "\"lamps\":[";
-  for (uint8_t i = 0; i < 3; i++) {
-    if (i) j += ',';
+  j += "\"setup\":" + String(activeSetup) + ",\"lamps\":[";
+  bool firstLamp = true;
+  for (uint8_t i = 0; i < MAX_LAMPS; i++) {
+    if (!lampUsed(i)) continue;
+    if (!firstLamp) j += ',';
+    firstLamp = false;
     long ago = lampHeardMs[i] ? (long)((now - lampHeardMs[i]) / 1000) : -1;
-    j += "{\"ip\":\"" + lampIp[i] + "\",\"ago\":" + String(ago) + ",\"scene\":" + String(lampScene[i]) + "}";
+    j += "{\"i\":" + String(i) + ",\"name\":\"" + lampName[i] + "\",\"ip\":\"" + lampIp[i] + "\",\"mac\":\"" + lampMac[i] +
+         "\",\"ago\":" + String(ago) + ",\"scene\":" + String(lampScene[i]) + "}";
+  }
+  j += "],\"scan\":" + String(scanUntil && !scanQuiet ? 1 : 0) + ",\"found\":[";
+  bool firstFound = true;
+  for (uint8_t f = 0; f < foundN; f++) {
+    bool known = false;
+    for (uint8_t i = 0; i < MAX_LAMPS; i++) if (lampUsed(i) && (lampIp[i] == found[f].ip || (lampMac[i].length() && lampMac[i] == found[f].mac))) known = true;
+    if (known) continue;
+    if (!firstFound) j += ',';
+    firstFound = false;
+    j += "{\"ip\":\"" + found[f].ip + "\",\"mac\":\"" + found[f].mac + "\",\"mod\":\"" + found[f].module + "\"}";
   }
   j += "],\"follow\":" + String(followLamp) + ",\"looks\":[";
   for (uint8_t i = 0; i < 5; i++) { if (i) j += ','; j += btnLooks[i].valid ? '1' : '0'; }
@@ -2087,6 +2413,24 @@ void sendState() {
   if (anyMac) snprintf(rm, sizeof(rm), "%02X:%02X:%02X:%02X:%02X:%02X", src[0], src[1], src[2], src[3], src[4], src[5]); else rm[0] = 0;
   j += "\"rbtn\":" + String(lastBtn) + ",\"rago\":" + String(lastBtnMs ? (long)((now - lastBtnMs) / 1000) : -1L) +
        ",\"rmac\":\"" + String(rm) + "\",\"rlock\":" + String(remoteLocked ? 1 : 0) + ",\"espnow\":" + String(espNowOk ? 1 : 0) + "}";
+  server.send(200, "application/json", j);
+}
+
+// Remote monitor log as JSON. ?after=N returns only entries newer than N.
+void sendRemoteLog() {
+  uint32_t after = server.hasArg("after") ? strtoul(server.arg("after").c_str(), nullptr, 10) : 0;
+  uint32_t first = monCount > MON_N ? monCount - MON_N : 0;
+  if (after > first) first = after;
+  if (first > monCount) first = monCount;
+  uint32_t now = millis();
+  String j = "{\"n\":" + String(monCount) + ",\"e\":[";
+  for (uint32_t k = first; k < monCount; k++) {
+    const MonEntry& e = monLog[k % MON_N];
+    if (k > first) j += ',';
+    String t = e.text; t.replace("\\", "\\\\"); t.replace("\"", "\\\"");
+    j += "{\"ago\":" + String((now - e.ms) / 1000) + ",\"t\":\"" + t + "\"}";
+  }
+  j += "]}";
   server.send(200, "application/json", j);
 }
 
@@ -2210,6 +2554,7 @@ void startWebServer() {
   server.on("/", []() { server.send(200, "text/html", PAGE); });
   server.on("/state", sendState);
   server.on("/set", handleSet);
+  server.on("/remlog", sendRemoteLog);
   server.on("/diag", []() { server.send(200, "text/plain", diagText()); });
   server.on("/update", HTTP_GET, []() {
     if (!server.authenticate("clock", UPDATE_PASSWORD)) return server.requestAuthentication();
@@ -2562,6 +2907,8 @@ void loop() {
   handleLamps();
   learnTick();
   registerLamps();
+  lampScanTick();
+  autoFindLamps();
   linkTick();
   handleRemote();
   if (sinricEnabled() && WiFi.status() == WL_CONNECTED) SinricPro.handle();

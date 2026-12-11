@@ -107,3 +107,12 @@ My network blocks broadcast discovery, so devices talk by direct IP, and the clo
 ([firmware/led_clock_sinric](../firmware/led_clock_sinric/led_clock_sinric.ino))
 - **Hub link that survives IP changes.** The clock and the Light Deck hub tell each other their IPs over UDP. If both change at once (for example after a network outage), the clock leaves its IP on an MQTT relay, encrypted with AES-256-GCM using a key set during pairing (`/link`), where the hub picks it up.
 - Secrets moved out of the sketch into a git-ignored `secrets.h` for this repo.
+
+## Dec 11 — Home and school light setups, remote monitor
+
+Over break the clock came home, where there's a different set of WiZ lights. Instead of retyping lamp IPs every time it moves, the clock now remembers two light setups, **School** and **Home**, with up to 6 named lamps each. Each setup keeps its own learned remote buttons. Switching is one tap on the Remote tab.
+
+My home router allows network discovery (school Wi-Fi blocks it), so a **Find lamps** button searches for WiZ lamps and adds them with one tap. Lamps are remembered by MAC address. On the Home setup the clock searches again every minute, so a lamp that gets a new IP after a power outage is picked back up automatically.
+
+I also added a **Remote monitor** to the page: a live log of every raw ESP-NOW packet the clock hears from the WiZ remote (sender, signal strength, bytes, decoded button) and every change the lamps report back. It makes figuring out new buttons much easier than watching the Serial Monitor.
+

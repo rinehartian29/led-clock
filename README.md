@@ -20,6 +20,8 @@ This repo documents the whole build: the hardware, every firmware version from t
 - **9 animations:** Solid, Snake, Breathe, Two-color breathe, Two-color snake, Rainbow, Fire, Music (beat-synced), Dynamic palettes. The snake modes trace each digit the way you'd write it by hand.
 - **Phone control page** served by the clock itself: color wheel with a live preview of the clock, brightness, modes, second color, per-digit colors, night dimming, countdown timer, minute-change transitions
 - **Google Home without a hub** through Sinric Pro: one light for color/brightness, a second "Clock Mode" light whose brightness selects the animation (so routines can switch modes), and a switch
+- **School and Home light setups:** remembers two sets of up to 6 named WiZ lamps, finds lamps on networks that allow discovery, and tracks them by MAC address when their IPs change
+- **Remote monitor:** a live log on the phone page of the raw packets the WiZ remote sends and what each lamp reports
 - **Works with my other lighting projects:** answers WiZ-style UDP commands (so a DIY control panel treats it like a WiZ bulb), follows a WiZ remote, and syncs with a "Light Deck" hub
 - **Reliability:** LED rendering runs in its own FreeRTOS task, automatic Wi-Fi recovery, watchdog, and a `/diag` page that reports why it last restarted
 - **Wi-Fi firmware updates** from a browser (`/update`), so the clock never has to come off the wall
@@ -75,6 +77,7 @@ The short version (full story with the debugging details in [docs/build-log.md](
 7. **Reliability.** Display got choppy and the clock dropped off Wi-Fi until unplugged; fixed by moving LED rendering to its own task, adding Wi-Fi recovery, a watchdog and diagnostics.
 8. **Wi-Fi updates + redesigned control page.** Prototyped the new page as a design first, then built it into the firmware.
 9. **Version 2.** Per-digit colors, night dimming, Rainbow/Fire/Music/Dynamic modes, timers, WiZ remote support and the Light Deck hub link.
+10. **Home/School setups (Dec).** Two saved lamp setups, lamp discovery by MAC, and a live remote monitor.
 
 Every one of those stages is saved in [history/](history/) so you can see how the code grew.
 

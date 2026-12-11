@@ -24,7 +24,8 @@ This repo documents the whole build: the hardware, every firmware version from t
 - **Remote monitor:** a live log on the phone page of the raw packets the WiZ remote sends and what each lamp reports
 - **Works with my other lighting projects:** answers WiZ-style UDP commands (so a DIY control panel treats it like a WiZ bulb), follows a WiZ remote, and syncs with a "Light Deck" hub
 - **Reliability:** LED rendering runs in its own FreeRTOS task, automatic Wi-Fi recovery, watchdog, and a `/diag` page that reports why it last restarted
-- **Wi-Fi firmware updates** from a browser (`/update`), so the clock never has to come off the wall
+- **Automatic updates:** checks `firmware/release/` in this repo every 6 hours and installs newer builds over HTTPS (release builds contain no keys)
+- **Wi-Fi firmware updates** from a browser (`/update`), so the clock never has to come off the wall, plus Arduino IDE network uploads at home
 - **Phone-based Wi-Fi setup:** on first boot it opens its own hotspot and setup page, which also shows its MAC address for networks that require device registration
 
 ## Hardware

@@ -98,6 +98,14 @@
  *   - Every minute it prints a status line to the Serial Monitor, and
  *     http://<clock IP>/diag shows the same info plus why it last restarted.
  *
+ * AUTOMATIC UPDATES: every 6 hours (and 3 minutes after starting) the clock
+ *   checks firmware/release/ in the GitHub repo. If version.txt there is
+ *   newer than FW_VERSION below, it downloads the .bin over HTTPS (checked
+ *   against the ESP32's built-in trusted certificates) and installs it. Turn
+ *   it off or "Check now" on the Device tab. Builds posted there contain no
+ *   keys: the Sinric keys and update password live in the clock's own flash
+ *   (copied there from this sketch the first time it runs).
+ *
  * WI-FI UPDATES (no USB cable needed), from any computer on the same Wi-Fi
  *   Arduino IDE (easiest at home): Tools > Port > Network ports > "led-clock"
  *     then Upload as usual; it asks for the password = UPDATE_PASSWORD.
@@ -134,6 +142,18 @@
 #include <SinricPro.h>
 #include <SinricProLight.h>
 #include <SinricProSwitch.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <NetworkClientSecure.h>
+
+// --- Firmware version + where automatic updates come from ---
+// Bump FW_VERSION (YYYYMMDD + 2-digit build) for every release posted to firmware/release/.
+const uint32_t FW_VERSION = 2026121101;
+const char* FW_VERSION_URL = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/version.txt";
+const char* FW_BIN_URL     = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/led_clock_sinric.ino.bin";
+// The ESP32's built-in list of trusted root certificates (used to check GitHub's HTTPS certificate)
+extern const uint8_t crtBundleStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t crtBundleEnd[]   asm("_binary_x509_crt_bundle_end");
 
 // ===================== USER CONFIG =====================
 
@@ -441,7 +461,38 @@ const uint8_t MASK_P     = 0x73;
 const uint8_t MASK_U     = 0x3E;
 const CRGB    MARK       = CRGB(255, 255, 255);
 
-bool sinricEnabled() { return strlen(SINRIC_APP_KEY) > 0 && strlen(CLOCK_DEVICE_ID) > 0; }
+// Keys and the update password live in the clock's flash ("keys" settings). The first time
+// a build that has them compiled in runs, they're copied there; builds without them
+// (like the automatic updates from GitHub) keep using the saved ones.
+String skAppKey, skAppSecret, skClockId, skModeId, skSnakeId, updPass;
+// Automatic updates
+bool     autoUpdate = true;                 // saved setting "aupd"
+uint32_t lastUpdCheckMs = 0;
+bool     updCheckNow = false;               // "Check now" on the page
+uint32_t latestVersion = 0;
+String   updStatus = "Not checked yet";
+void loadSecrets() {
+  Preferences k;
+  k.begin("keys", false);
+  auto pick = [&](const char* name, const char* built) -> String {
+    String v = k.getString(name, "");
+    String b = built ? String(built) : String("");
+    if (b == "change-me") b = "";                      // placeholder from secrets.example.h
+    if (b.length() && v != b) { k.putString(name, b); v = b; }   // a build with real values updates the saved ones
+    return v;
+  };
+  skAppKey    = pick("app",  SINRIC_APP_KEY);
+  skAppSecret = pick("sec",  SINRIC_APP_SECRET);
+  skClockId   = pick("clk",  CLOCK_DEVICE_ID);
+  skModeId    = pick("mode", MODE_DEVICE_ID);
+  skSnakeId   = pick("snk",  SNAKE2_DEVICE_ID);
+  updPass     = pick("upd",  UPDATE_PASSWORD);
+  if (!updPass.length()) updPass = "change-me";        // only if no password was ever set
+  k.end();
+  Serial.printf("Keys: Google Home %s, update password %s\n", skAppKey.length() ? "set" : "not set", "set");
+}
+
+bool sinricEnabled() { return skAppKey.length() > 0 && skClockId.length() > 0; }
 uint32_t rgbOf(const CRGB& c) { return (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b; }
 void markSave() { panelSaveDue = true; panelLastChange = millis(); }
 
@@ -756,6 +807,7 @@ void saveSettings() {
   prefs.putUChar("offa", offAct);
   prefs.putUChar("ona", onAct);
   prefs.putBool("fdim", followDim);
+  prefs.putBool("aupd", autoUpdate);
 }
 
 void loadSettings() {
@@ -803,6 +855,7 @@ void loadSettings() {
   offAct = prefs.getUChar("offa", oldOffWith ? 1 : 0); if (offAct > 2) offAct = 0;
   onAct  = prefs.getUChar("ona",  oldOffWith ? 1 : 0); if (onAct > 1) onAct = 0;
   followDim = prefs.getBool("fdim", true);
+  autoUpdate = prefs.getBool("aupd", true);
 }
 
 void setMode(uint8_t m) {
@@ -1221,23 +1274,23 @@ void startSinric() {
     Serial.println("Sinric Pro not set up: Google Home off, phone page still works.");
     return;
   }
-  SinricProLight& clock = SinricPro[CLOCK_DEVICE_ID];
+  SinricProLight& clock = SinricPro[skClockId.c_str()];
   clock.onPowerState(onClockPower);
   clock.onBrightness(onClockBrightness);
   clock.onAdjustBrightness(onClockAdjustBrightness);
   clock.onColor(onClockColor);
   clock.onColorTemperature(onClockColorTemp);
 
-  if (strlen(MODE_DEVICE_ID) > 0) {
-    SinricProLight& mode = SinricPro[MODE_DEVICE_ID];
+  if (skModeId.length() > 0) {
+    SinricProLight& mode = SinricPro[skModeId.c_str()];
     mode.onPowerState(onModePower);
     mode.onBrightness(onModeBrightness);
     mode.onAdjustBrightness(onModeAdjustBrightness);
     mode.onColor(onModeColor);
     mode.onColorTemperature(onModeColorTemp);
   }
-  if (strlen(SNAKE2_DEVICE_ID) > 0) {
-    SinricProSwitch& snake2 = SinricPro[SNAKE2_DEVICE_ID];
+  if (skSnakeId.length() > 0) {
+    SinricProSwitch& snake2 = SinricPro[skSnakeId.c_str()];
     snake2.onPowerState(onSnake2Power);
   }
   SinricPro.onConnected([]() {
@@ -1249,7 +1302,7 @@ void startSinric() {
     Serial.println("Disconnected from Sinric Pro");
   });
   sinricOfflineSince = millis();
-  SinricPro.begin(SINRIC_APP_KEY, SINRIC_APP_SECRET);
+  SinricPro.begin(skAppKey.c_str(), skAppSecret.c_str());
 }
 
 void reportChanges() {
@@ -1260,7 +1313,7 @@ void reportChanges() {
   lastLocalChange = millis();
 
   if (reportLight) {
-    SinricProLight& clock = SinricPro[CLOCK_DEVICE_ID];
+    SinricProLight& clock = SinricPro[skClockId.c_str()];
     bool ok = clock.sendPowerStateEvent(lightOn);
     ok = clock.sendBrightnessEvent(brightnessPct) && ok;
     ok = clock.sendColorEvent(mainColor.r, mainColor.g, mainColor.b) && ok;
@@ -1268,15 +1321,15 @@ void reportChanges() {
   }
   if (reportMode) {
     bool ok = true;
-    if (strlen(MODE_DEVICE_ID) > 0) {
-      SinricProLight& mode = SinricPro[MODE_DEVICE_ID];
+    if (skModeId.length() > 0) {
+      SinricProLight& mode = SinricPro[skModeId.c_str()];
       ok = mode.sendPowerStateEvent(displayMode != MODE_SOLID) && ok;
       if (displayMode != MODE_SOLID) ok = mode.sendBrightnessEvent(modeToPct(displayMode)) && ok;
       if (color2Auto) ok = mode.sendColorEvent(255, 255, 255) && ok;
       else ok = mode.sendColorEvent((color2 >> 16) & 0xFF, (color2 >> 8) & 0xFF, color2 & 0xFF) && ok;
     }
-    if (strlen(SNAKE2_DEVICE_ID) > 0) {
-      SinricProSwitch& snake2 = SinricPro[SNAKE2_DEVICE_ID];
+    if (skSnakeId.length() > 0) {
+      SinricProSwitch& snake2 = SinricPro[skSnakeId.c_str()];
       ok = snake2.sendPowerStateEvent(displayMode == MODE_SNAKE2) && ok;
     }
     if (ok) reportMode = false;
@@ -1354,6 +1407,8 @@ void applySetting(const String& k, const String& v) {
   }
   else if (k == "scan")    { startLampScan(false); }
   else if (k == "blink")   { startBlink(v); }
+  else if (k == "aupd")    { autoUpdate = iv != 0; }
+  else if (k == "updcheck") { updCheckNow = true; updStatus = "Checking..."; }
   else if (k == "follow") { followLamp = constrain(iv, -1, MAX_LAMPS - 1); if (followLamp >= 0 && !lampUsed(followLamp)) followLamp = -1; }
   else if (k == "savelook")  { if (iv >= 0 && iv < 5) btnLooks[iv] = captureLook(); }
   else if (k == "clearlook") { if (iv >= 0 && iv < 5) { btnLooks[iv].valid = 0; triggers[iv].valid = 0; triggers[iv].mask = 0; } }
@@ -2179,7 +2234,10 @@ details summary{cursor:pointer}
   <div><span class="mut">MAC address</span><span class="num" id="mac"></span></div>
   <div><span class="mut">IP address</span><span class="num" id="ip"></span></div>
   <a href="/diag"><span>Diagnostics</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
-  <a href="/update"><span>Update firmware</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
+  <div><span class="mut">Firmware</span><span class="num" id="fwv"></span></div>
+  <div><span>Install updates automatically<br><span class="mut" id="upds"></span></span><button class="tg" id="aupd" aria-label="Install updates automatically"></button></div>
+  <div><span class="mut">Updates come from GitHub every 6 hours</span><button class="bt" id="updchk">Check now</button></div>
+  <a href="/update"><span>Update from a file</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
   <a href="/link"><span>Link to Light Deck</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
  </div>
 </section>
@@ -2189,7 +2247,7 @@ details summary{cursor:pointer}
 const $=id=>document.getElementById(id);
 let S={on:1,color:'ff3c00',bri:50,mode:0,speed:128,c2:'0040ff',c2auto:1,shade:90,mac:'',ip:'',google:'',
  pd:0,dc:['ff3c00','ff3c00','00c8ff','00c8ff'],colon:'ffffff',h24:0,lead:0,blink:1,ndon:0,ndf:1380,ndt:420,ndl:10,trans:1,afx:1,timer:0,
- dpal:['ff3a3a','ff8a00'],mpal:['ff3ef0','29f0ff','ffd23f'],lamps:[],found:[],scan:0,scanned:0,setup:0,follow:-1,looks:[0,0,0,0,0],trig:[0,0,0,0,0],learn:-1,lstage:0,lres:0,offact:0,onact:0,fdim:1,offred:1,lkd:[{},{},{},{},{}],scenes:[],rbtn:0,rago:-1,rmac:'',rlock:0,espnow:0};
+ dpal:['ff3a3a','ff8a00'],mpal:['ff3ef0','29f0ff','ffd23f'],fw:0,aupd:1,upds:'',lamps:[],found:[],scan:0,scanned:0,setup:0,follow:-1,looks:[0,0,0,0,0],trig:[0,0,0,0,0],learn:-1,lstage:0,lres:0,offact:0,onact:0,fdim:1,offred:1,lkd:[{},{},{},{},{}],scenes:[],rbtn:0,rago:-1,rmac:'',rlock:0,espnow:0};
 let lastTouch=0, online=true;
 
 // ---- tabs (remembered on this phone) ----
@@ -2360,6 +2418,8 @@ function showRsub(k){rsub=k;document.querySelectorAll('[data-rs]').forEach(b=>{b
  document.querySelectorAll('.rsec').forEach(c=>c.hidden=c.id!=='rs-'+k);try{localStorage.setItem('rsub',k);}catch(e){}}
 document.querySelectorAll('[data-rs]').forEach(b=>b.onclick=()=>showRsub(b.dataset.rs));showRsub(rsub);
 $('monfold').addEventListener('toggle',()=>{if(!$('monfold').open&&monOn)$('monlive').click();});
+$('aupd').onclick=()=>{S.aupd=S.aupd?0:1;send({aupd:S.aupd},1);drawExtra();};
+$('updchk').onclick=()=>{S.upds='Checking...';send({updcheck:1},1);drawExtra();setTimeout(()=>fetch('/state').then(r=>r.json()).then(apply),5000);};
 $('newlamp').onclick=()=>send({newlamp:1},1);
 // ---- Remote monitor ----
 let monOn=false,monAfter=0,monTimer=null,monRows=[];
@@ -2398,6 +2458,9 @@ function drawExtra(){
   if(document.activeElement!==$('lkcol'+i))$('lkcol'+i).value='#'+(L.color||'ff3c00');
   if(document.activeElement!==$('lkb'+i)){$('lkb'+i).value=L.bri||50;$('lkbv'+i).textContent=(L.bri||50)+'%';}
   $('lkcr'+i).style.opacity=$('lkbr'+i).style.opacity=off?.35:1;});
+ $('fwv').textContent=S.fw?String(S.fw).replace(/^(\d{4})(\d{2})(\d{2})(\d{2})$/,'$1-$2-$3 #$4'):'';
+ $('aupd').setAttribute('aria-pressed',S.aupd?'true':'false');$('aupd').classList.toggle('on',!!S.aupd);
+ $('upds').textContent=S.upds||'';
  $('fsum-onoff').textContent=['Nothing','Clock off','Night look'][S.offact]||'';
  $('fsum-esp').textContent=!S.espnow?'Off':S.rlock?'One remote':(S.rmac?'Heard '+S.rmac:'Nothing heard yet');
  if(document.activeElement!==$('offact'))$('offact').value=S.offact;
@@ -2535,7 +2598,9 @@ void sendState() {
   bool anyMac = false; for (uint8_t i = 0; i < 6; i++) if (src[i]) anyMac = true;
   if (anyMac) snprintf(rm, sizeof(rm), "%02X:%02X:%02X:%02X:%02X:%02X", src[0], src[1], src[2], src[3], src[4], src[5]); else rm[0] = 0;
   j += "\"rbtn\":" + String(lastBtn) + ",\"rago\":" + String(lastBtnMs ? (long)((now - lastBtnMs) / 1000) : -1L) +
-       ",\"rmac\":\"" + String(rm) + "\",\"rlock\":" + String(remoteLocked ? 1 : 0) + ",\"espnow\":" + String(espNowOk ? 1 : 0) + "}";
+       ",\"rmac\":\"" + String(rm) + "\",\"rlock\":" + String(remoteLocked ? 1 : 0) + ",\"espnow\":" + String(espNowOk ? 1 : 0) +
+       ",\"fw\":" + String(FW_VERSION) + ",\"fwl\":" + String(latestVersion) + ",\"aupd\":" + String(autoUpdate ? 1 : 0) +
+       ",\"upds\":\"" + updStatus + "\"}";
   server.send(200, "application/json", j);
 }
 
@@ -2596,7 +2661,7 @@ String updateError;
 void handleUpdateUpload() {
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    updateAllowed = server.authenticate("clock", UPDATE_PASSWORD);
+    updateAllowed = server.authenticate("clock", updPass.c_str());
     updateOk = false;
     updateError = "";
     if (!updateAllowed) return;
@@ -2636,7 +2701,7 @@ void handleUpdateDone() {
 
 // ---------- pairing with the Light Deck hub (/link, same login as /update) ----------
 void handleLinkPage() {
-  if (!server.authenticate("clock", UPDATE_PASSWORD)) return server.requestAuthentication();
+  if (!server.authenticate("clock", updPass.c_str())) return server.requestAuthentication();
   String msg;
   if (server.method() == HTTP_POST) {
     String code = server.arg("code"); code.trim();
@@ -2680,7 +2745,7 @@ void startWebServer() {
   server.on("/remlog", sendRemoteLog);
   server.on("/diag", []() { server.send(200, "text/plain", diagText()); });
   server.on("/update", HTTP_GET, []() {
-    if (!server.authenticate("clock", UPDATE_PASSWORD)) return server.requestAuthentication();
+    if (!server.authenticate("clock", updPass.c_str())) return server.requestAuthentication();
     server.send(200, "text/html", UPDATE_PAGE);
   });
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
@@ -2973,6 +3038,8 @@ void startWatchdog() {
 void setup() {
   Serial.begin(115200);
   delay(200);
+  Serial.printf("LED clock firmware %lu\n", (unsigned long)FW_VERSION);
+  loadSecrets();
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   for (uint8_t i = 0; i < 7; i++) segPos[SEGMENT_ORDER[i]] = i;
@@ -3025,9 +3092,59 @@ void setup() {
 // ---------- Arduino IDE network uploads (ArduinoOTA) ----------
 // Shows up in the IDE as Tools > Port > Network ports > "led-clock" on networks that allow
 // discovery (home). Same password as the /update page. Also makes http://led-clock.local work.
+// ---------- Automatic updates from GitHub ----------
+
+void checkForUpdate(bool manual) {
+  if (WiFi.status() != WL_CONNECTED) { updStatus = "No Wi-Fi"; return; }
+  NetworkClientSecure client;
+  client.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
+  client.setTimeout(12);
+  HTTPClient http;
+  http.setTimeout(8000);
+  if (!http.begin(client, FW_VERSION_URL)) { updStatus = "Couldn't reach GitHub"; return; }
+  esp_task_wdt_reset();
+  int code = http.GET();
+  String body = code == 200 ? http.getString() : String();
+  http.end();
+  esp_task_wdt_reset();
+  if (code != 200) { updStatus = "Check failed (HTTP " + String(code) + ")"; Serial.println("Update check: " + updStatus); return; }
+  body.trim();
+  latestVersion = strtoul(body.c_str(), nullptr, 10);
+  if (!latestVersion) { updStatus = "Check failed (bad version file)"; return; }
+  if (latestVersion <= FW_VERSION) { updStatus = "Up to date"; Serial.printf("Update check: up to date (%lu)\n", (unsigned long)FW_VERSION); return; }
+  if (!autoUpdate && !manual) { updStatus = "Version " + String(latestVersion) + " available"; return; }
+
+  Serial.printf("Update: installing %lu (running %lu)\n", (unsigned long)latestVersion, (unsigned long)FW_VERSION);
+  updStatus = "Installing " + String(latestVersion) + "...";
+  renderPaused = true;
+  delay(60);
+  showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK);
+  NetworkClientSecure bin;
+  bin.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
+  bin.setTimeout(20);
+  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.onProgress([](int done, int total) { esp_task_wdt_reset(); });
+  t_httpUpdate_return r = httpUpdate.update(bin, FW_BIN_URL);
+  // only gets here if it failed (success restarts the clock)
+  renderPaused = false;
+  updStatus = "Install failed: " + httpUpdate.getLastErrorString();
+  Serial.println("Update: " + updStatus + " (old code keeps running)");
+  (void)r;
+}
+
+void updateTick() {
+  uint32_t now = millis();
+  bool due = lastUpdCheckMs ? now - lastUpdCheckMs > 6UL * 3600000UL : now > 180000UL;   // every 6 h, first one 3 min after start
+  if (!updCheckNow && !due) return;
+  bool manual = updCheckNow;
+  updCheckNow = false;
+  lastUpdCheckMs = now ? now : 1;
+  if (manual || autoUpdate) checkForUpdate(manual);
+}
+
 void startArduinoOta() {
   ArduinoOTA.setHostname("led-clock");
-  ArduinoOTA.setPassword(UPDATE_PASSWORD);
+  ArduinoOTA.setPassword(updPass.c_str());
   ArduinoOTA.onStart([]() {
     Serial.println("Arduino IDE update: receiving");
     renderPaused = true;
@@ -3051,6 +3168,7 @@ void loop() {
 
   server.handleClient();
   ArduinoOTA.handle();
+  updateTick();
   handlePanel();
   handleLamps();
   learnTick();

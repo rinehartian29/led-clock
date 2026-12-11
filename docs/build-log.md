@@ -117,3 +117,8 @@ My home router allows network discovery (school Wi-Fi blocks it), so a **Find la
 I also added a **Remote monitor** to the page: a live log of every raw ESP-NOW packet the clock hears from the WiZ remote (sender, signal strength, bytes, decoded button) and every change the lamps report back. It makes figuring out new buttons much easier than watching the Serial Monitor.
 
 The same update added Arduino IDE network uploads: at home, either of my computers' Arduino IDE sees the clock as a network port ("led-clock") and can flash it without a cable. On school Wi-Fi, where discovery is blocked, the browser `/update` page still works.
+
+### Automatic updates
+
+Every update needed someone at a computer to log in, so the clock now updates itself. Every 6 hours it checks `firmware/release/version.txt` in this repo. When there's a newer version, it downloads the `.bin` over HTTPS and installs it, with no login and no cable. To make that safe in a public repo, the release builds contain no secrets: the Sinric Pro keys and update password moved into the clock's own flash, copied there once from a private build.
+

@@ -151,7 +151,7 @@
 
 // --- Firmware version + where automatic updates come from ---
 // Bump FW_VERSION (YYYYMMDD + 2-digit build) for every release posted to firmware/release/.
-const uint32_t FW_VERSION = 2026121104;
+const uint32_t FW_VERSION = 2026121105;
 const char* FW_VERSION_URL = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/version.txt";
 const char* FW_BIN_URL     = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/led_clock_sinric.ino.bin";
 // The ESP32's built-in list of trusted root certificates (used to check GitHub's HTTPS certificate)
@@ -1882,7 +1882,8 @@ void learnTick() {
 // ---------- WiZ remote over ESP-NOW (method 2, receive only) ----------
 // Packet layout (from WLED's WiZmote support):
 //   [0] program 0x91 (On) / 0x81 (others)   [1..4] sequence number, LSB first
-//   [5] 0x32                                [6] button   [7] 0x01   [8] battery %
+//   [5] 0x32 (older remotes) or 0x20 (newer) [6] button   [7] 0x01   [8] battery %
+//   newer remotes add 4 more bytes (a checksum) after the battery byte
 // Buttons: 1 On, 2 Off, 3 Night, 8 dimmer, 9 brighter, 16-19 presets 1-4
 
 const char* remoteButtonName(uint8_t b) {
@@ -1904,7 +1905,7 @@ void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len)
     q.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
     rawHead = next;
   }
-  if (len < 9 || data[5] != 0x32 || (data[0] != 0x91 && data[0] != 0x81)) return;
+  if (len < 9 || (data[5] != 0x32 && data[5] != 0x20) || (data[0] != 0x91 && data[0] != 0x81)) return;
   if (remoteLocked && memcmp(info->src_addr, remoteMac, 6) != 0) return;
   uint32_t seq = data[1] | (uint32_t)data[2] << 8 | (uint32_t)data[3] << 16 | (uint32_t)data[4] << 24;
   if (seq == lastSeq) return;                         // the remote repeats each press
@@ -1928,7 +1929,7 @@ void handleRemote() {
                      q.mac[0], q.mac[1], q.mac[2], q.mac[3], q.mac[4], q.mac[5], q.rssi);
     for (uint8_t i = 0; i < q.len && n < (int)sizeof(line) - 4; i++) n += snprintf(line + n, sizeof(line) - n, " %02X", q.data[i]);
     String t(line);
-    if (q.len >= 9 && q.data[5] == 0x32 && (q.data[0] == 0x91 || q.data[0] == 0x81)) {
+    if (q.len >= 9 && (q.data[5] == 0x32 || q.data[5] == 0x20) && (q.data[0] == 0x91 || q.data[0] == 0x81)) {
       uint32_t seq = q.data[1] | (uint32_t)q.data[2] << 8 | (uint32_t)q.data[3] << 16 | (uint32_t)q.data[4] << 24;
       static uint32_t lastLoggedSeq = 0xFFFFFFFF;
       t += " -> button " + String(remoteButtonName(q.data[6])) + " (code " + String(q.data[6]) + "), seq " + String(seq) +

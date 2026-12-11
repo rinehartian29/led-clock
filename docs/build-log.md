@@ -122,3 +122,7 @@ The same update added Arduino IDE network uploads: at home, either of my compute
 
 Every update needed someone at a computer to log in, so the clock now updates itself. Every 6 hours it checks `firmware/release/version.txt` in this repo. When there's a newer version, it downloads the `.bin` over HTTPS and installs it, with no login and no cable. To make that safe in a public repo, the release builds contain no secrets: the Sinric Pro keys and update password moved into the clock's own flash, copied there once from a private build.
 
+### Reading the remote directly
+
+The Remote monitor showed my WiZ remote's packets arriving fine, but the clock ignored them. Byte 6 was `0x20` instead of the `0x32` in the WiZmote format I'd based the code on (WLED's), and there are 4 extra bytes at the end, probably a newer remote firmware. Example press: `81 C9 08 00 00 20 10 01 60 D2 BC 98 C5` = sequence 2249, button 1 (code 16), battery 96%. The clock now accepts both formats. That fix went out as an automatic update.
+

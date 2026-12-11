@@ -47,11 +47,17 @@
  *
  * LIGHT SETUPS (School / Home): the clock remembers two sets of WiZ lamps,
  *   up to 6 lamps each, with your own names. Pick the setup on the Remote
- *   tab of the phone page; each setup keeps its own lamps, learned remote
- *   buttons and "copy a lamp" choice. "Find lamps" searches the network for
+ *   tab of the phone page; each setup keeps its own lamps and "copy a lamp"
+ *   choice. Learned remote buttons are SHARED: the clock remembers what each
+ *   button makes a lamp look like, so learning at home adds to what it
+ *   learned at school instead of replacing it. "Find lamps" searches the network for
  *   WiZ lamps (works on a home router; school Wi-Fi blocks it, so type IPs
  *   there). Lamps found this way are remembered by MAC address, and if one
  *   goes quiet the clock searches for it again and picks up its new IP.
+ *
+ * WHICH LAMP IS WHICH: each lamp (and each lamp Find lamps turns up) has a
+ *   Blink button. The lamp flashes a few times, then goes back to exactly
+ *   what it was showing.
  *
  * REMOTE MONITOR: the Remote tab has a live log of every raw ESP-NOW packet
  *   the clock hears (sender MAC, signal, bytes, decoded button) and every
@@ -210,8 +216,9 @@ struct Look {
   uint32_t dc[4];
 };
 struct SceneLook { uint8_t sceneId; uint8_t reserved[3]; Look look; };
-// A learned remote button: what each lamp changed to when the button was pressed
-// (mask bit i = lamp i was recorded; key = that lamp's state fingerprint)
+// A learned remote button: the lamp states (color/scene + brightness fingerprints) that button
+// produces, from ANY lamp in either setup. mask bit k = key[k] is in use. Shared by School and
+// Home, so a button learned in one place keeps working in the other.
 struct Trigger { uint8_t valid, mask, reserved[2]; uint32_t key[6]; };   // key[MAX_LAMPS]
 struct TriggerV1 { uint8_t valid, mask, reserved[2]; uint32_t key[3]; };  // older 3-lamp format (read once to convert)
 
@@ -339,6 +346,12 @@ uint8_t  foundN = 0;
 uint32_t scanUntil = 0, scanNextSend = 0;
 bool     scanQuiet = false;                // background search for a lamp that went quiet (not shown on the page)
 uint32_t lastAutoFindMs = 0;
+// Blink a lamp so you can see which one it is
+String   blinkIp;                          // lamp being blinked ("" = none)
+uint8_t  blinkStep = 0;                    // 0 waiting for its current state, 1..8 flashing, 9 restore
+uint32_t blinkNextMs = 0, blinkQuietUntil = 0;
+String   blinkSaved;
+String   blinkLastIp;                      // stays set after the blink, for the quiet period                       // the lamp's state before blinking (its getPilot reply)
 int8_t   followLamp     = -1;          // -1 off, else copy that lamp's color and on/off
 uint32_t remoteQuietUntil = 0;         // ignore lamp updates right after a remote press
 volatile uint8_t  pendingBtn = 0;
@@ -382,7 +395,7 @@ uint32_t lampBase[MAX_LAMPS] = {0};     // each lamp's fingerprint without brigh
 int      lampDim[MAX_LAMPS]  = {0};
 uint32_t lastDimMs = 0;
 int8_t   lampOn[MAX_LAMPS] = {-1, -1, -1, -1, -1, -1};
-Trigger  setupTrig[NUM_SETUPS][5];      // learned remote buttons, per setup (the active one is copied into triggers[])
+Trigger  setupTrig[NUM_SETUPS][5];      // only used once, to merge older per-setup learned buttons
 const uint32_t LEARN_WAIT_MS = 30000, LEARN_COLLECT_MS = 2500;
 const uint8_t MAX_SCENE_LOOKS = 6;
 SceneLook sceneLooks[MAX_SCENE_LOOKS];
@@ -437,6 +450,8 @@ void markSave() { panelSaveDue = true; panelLastChange = millis(); }
 // ---------- Light setups (School / Home) ----------
 
 void startLampScan(bool quiet);
+void addTriggerKey(Trigger& T, uint32_t key);
+bool triggerHas(const Trigger& T, uint32_t key);
 
 bool lampUsed(uint8_t i) { return i < MAX_LAMPS && (lampIp[i].length() || lampName[i].length()); }
 
@@ -458,7 +473,6 @@ void storeActiveSetup() {
     setupIp[activeSetup][i] = lampIp[i]; setupName[activeSetup][i] = lampName[i]; setupMac[activeSetup][i] = lampMac[i];
   }
   setupFollow[activeSetup] = followLamp;
-  memcpy(setupTrig[activeSetup], triggers, sizeof(triggers));
 }
 
 // Make setup s the active one
@@ -469,7 +483,6 @@ void loadActiveSetup(uint8_t s) {
   }
   followLamp = setupFollow[activeSetup];
   if (followLamp < -1 || followLamp >= MAX_LAMPS || (followLamp >= 0 && !lampUsed(followLamp))) followLamp = -1;
-  memcpy(triggers, setupTrig[activeSetup], sizeof(triggers));
   learnSlot = -1;
   foundN = 0;
   resetLampState(-1);
@@ -517,7 +530,33 @@ void loadLampSetups() {
     }
     Serial.println("Lamp settings moved into the \"School\" setup");
   }
+  // Learned remote buttons, shared by both setups
+  memset(triggers, 0, sizeof(triggers));
+  if (prefs.isKey("trigs") && prefs.getBytesLength("trigs") == sizeof(triggers)) prefs.getBytes("trigs", triggers, sizeof(triggers));
+  else {                                         // merge the older per-setup buttons (per-lamp keys) into the shared list
+    for (uint8_t s = 0; s < NUM_SETUPS; s++)
+      for (uint8_t n = 0; n < 5; n++) {
+        if (!setupTrig[s][n].valid) continue;
+        for (uint8_t i = 0; i < MAX_LAMPS; i++) if (setupTrig[s][n].mask & (1 << i)) addTriggerKey(triggers[n], setupTrig[s][n].key[i]);
+      }
+  }
   loadActiveSetup(prefs.getUChar("setup", 0));
+}
+
+// Add one lamp state to a button's list (skip duplicates; when full, drop the oldest)
+void addTriggerKey(Trigger& T, uint32_t key) {
+  if (!key) return;
+  for (uint8_t k = 0; k < MAX_LAMPS; k++) if ((T.mask & (1 << k)) && T.key[k] == key) { T.valid = 1; return; }
+  for (uint8_t k = 0; k < MAX_LAMPS; k++)
+    if (!(T.mask & (1 << k))) { T.key[k] = key; T.mask |= 1 << k; T.valid = 1; return; }
+  for (uint8_t k = 0; k + 1 < MAX_LAMPS; k++) T.key[k] = T.key[k + 1];
+  T.key[MAX_LAMPS - 1] = key; T.valid = 1;
+}
+
+bool triggerHas(const Trigger& T, uint32_t key) {
+  if (!T.valid) return false;
+  for (uint8_t k = 0; k < MAX_LAMPS; k++) if ((T.mask & (1 << k)) && T.key[k] == key) return true;
+  return false;
 }
 
 // Lamp names: keep them short and free of characters that would break the page
@@ -538,7 +577,6 @@ void removeLamp(uint8_t i) {
   if (i >= MAX_LAMPS) return;
   lampIp[i] = ""; lampName[i] = ""; lampMac[i] = "";
   if (followLamp == i) followLamp = -1;
-  for (uint8_t n = 0; n < 5; n++) triggers[n].mask &= ~(1 << i);
   resetLampState(i);
 }
 
@@ -547,7 +585,6 @@ void addLamp(const String& ip, const String& mac) {
   int8_t i = firstFreeLamp();
   if (i < 0) return;
   lampIp[i] = ip; lampMac[i] = mac; lampName[i] = "Lamp " + String(i + 1);
-  for (uint8_t n = 0; n < 5; n++) triggers[n].mask &= ~(1 << i);   // nothing learned for a new lamp yet
   resetLampState(i);
 }
 
@@ -615,6 +652,62 @@ void autoFindLamps() {
     if (lampUsed(i) && lampMac[i].length() && (!lampHeardMs[i] || now - lampHeardMs[i] > 180000)) { startLampScan(true); return; }
 }
 
+// ---------- Blink a lamp (which light is which?) ----------
+
+void lampSend(const String& ip, const String& msg) {
+  IPAddress a;
+  if (!a.fromString(ip)) return;
+  panelUdp.beginPacket(a, PANEL_PORT); panelUdp.print(msg); panelUdp.endPacket();
+}
+
+void startBlink(const String& ip) {
+  bool known = false;
+  for (uint8_t i = 0; i < MAX_LAMPS; i++) if (lampUsed(i) && lampIp[i] == ip) known = true;
+  for (uint8_t f = 0; f < foundN; f++) if (found[f].ip == ip) known = true;
+  if (!known || WiFi.status() != WL_CONNECTED) return;
+  if (blinkIp.length() && blinkIp != ip && blinkStep >= 1) lampSend(blinkIp, "{\"method\":\"setPilot\",\"params\":{\"state\":true}}");
+  blinkIp = ip; blinkLastIp = ip; blinkSaved = ""; blinkStep = 0;
+  blinkNextMs = millis() + 700;                  // wait up to 0.7 s for its current state
+  blinkQuietUntil = millis() + 8000;
+  lampSend(ip, "{\"method\":\"getPilot\",\"params\":{}}");
+  Serial.printf("Blinking lamp %s\n", ip.c_str());
+}
+
+// Put the lamp back the way it was (from its getPilot reply)
+void restoreBlink() {
+  const String& s = blinkSaved;
+  String m;
+  if (!s.length()) m = "{\"method\":\"setPilot\",\"params\":{\"state\":true,\"temp\":2700,\"dimming\":60}}";
+  else if (s.indexOf("\"state\":false") >= 0) m = "{\"method\":\"setPilot\",\"params\":{\"state\":false}}";
+  else {
+    int scene = 0, r = -1, g = -1, b = -1, c = -1, w = -1, temp = 0, dim = 100, speed = 0;
+    panelInt(s, "sceneId", scene); panelInt(s, "r", r); panelInt(s, "g", g); panelInt(s, "b", b);
+    panelInt(s, "c", c); panelInt(s, "w", w); panelInt(s, "temp", temp); panelInt(s, "dimming", dim); panelInt(s, "speed", speed);
+    m = "{\"method\":\"setPilot\",\"params\":{\"state\":true,\"dimming\":" + String(constrain(dim, 10, 100));
+    if (scene > 0) { m += ",\"sceneId\":" + String(scene); if (speed > 0) m += ",\"speed\":" + String(speed); }
+    else if (temp > 0) m += ",\"temp\":" + String(temp);
+    else if (r >= 0 && g >= 0 && b >= 0) {
+      m += ",\"r\":" + String(r) + ",\"g\":" + String(g) + ",\"b\":" + String(b);
+      if (c >= 0) m += ",\"c\":" + String(c);
+      if (w >= 0) m += ",\"w\":" + String(w);
+    }
+    m += "}}";
+  }
+  lampSend(blinkIp, m);
+}
+
+// Called from loop(): 4 bright flashes, then restore
+void blinkTick() {
+  if (!blinkIp.length() || (int32_t)(millis() - blinkNextMs) < 0) return;
+  if (blinkStep >= 9) { restoreBlink(); blinkIp = ""; blinkQuietUntil = millis() + 3000; return; }
+  blinkStep++;
+  if (blinkStep == 9) { blinkNextMs = millis() + 300; return; }
+  bool on = blinkStep % 2 == 1;
+  lampSend(blinkIp, on ? "{\"method\":\"setPilot\",\"params\":{\"state\":true,\"r\":0,\"g\":180,\"b\":255,\"dimming\":100}}"
+                       : "{\"method\":\"setPilot\",\"params\":{\"state\":false}}");
+  blinkNextMs = millis() + 450;
+}
+
 void saveSettings() {
   prefs.putBool("on", lightOn);
   prefs.putUInt("rgb", rgbOf(mainColor));
@@ -653,8 +746,8 @@ void saveSettings() {
       snprintf(key, sizeof(key), "s%umc%u", s, i); prefs.putString(key, setupMac[s][i]);
     }
     snprintf(key, sizeof(key), "s%ufol", s); prefs.putChar(key, setupFollow[s]);
-    snprintf(key, sizeof(key), "s%utrig", s); prefs.putBytes(key, setupTrig[s], sizeof(setupTrig[s]));
   }
+  prefs.putBytes("trigs", triggers, sizeof(triggers));   // learned remote buttons (shared by both setups)
   prefs.putBool("lampv2", true);
   prefs.putBytes("rmac", remoteMac, 6);
   prefs.putBool("rlock", remoteLocked);
@@ -1260,9 +1353,10 @@ void applySetting(const String& k, const String& v) {
     for (uint8_t f = 0; f < foundN; f++) if (found[f].ip == v) { addLamp(found[f].ip, found[f].mac); break; }
   }
   else if (k == "scan")    { startLampScan(false); }
+  else if (k == "blink")   { startBlink(v); }
   else if (k == "follow") { followLamp = constrain(iv, -1, MAX_LAMPS - 1); if (followLamp >= 0 && !lampUsed(followLamp)) followLamp = -1; }
   else if (k == "savelook")  { if (iv >= 0 && iv < 5) btnLooks[iv] = captureLook(); }
-  else if (k == "clearlook") { if (iv >= 0 && iv < 5) { btnLooks[iv].valid = 0; triggers[iv].valid = 0; } }
+  else if (k == "clearlook") { if (iv >= 0 && iv < 5) { btnLooks[iv].valid = 0; triggers[iv].valid = 0; triggers[iv].mask = 0; } }
   else if (k == "learn") {                     // save the current look to button iv, then learn its lamp states
     if (iv >= 0 && iv < 5) {
       if (!btnLooks[iv].valid) btnLooks[iv] = captureLook();   // a starting look; change it anytime on the page
@@ -1274,7 +1368,7 @@ void applySetting(const String& k, const String& v) {
   else if (k == "offact")  { offAct = constrain(iv, 0, 2); }
   else if (k == "onact")   { onAct = constrain(iv, 0, 1); }
   else if (k == "fdim")    { followDim = iv != 0; }
-  else if (k == "cleartrig") { if (iv >= 0 && iv < 5) triggers[iv].valid = 0; }
+  else if (k == "cleartrig") { if (iv >= 0 && iv < 5) { triggers[iv].valid = 0; triggers[iv].mask = 0; } }
   // edit what a button does, separately from its learned trigger: lk<0-4>_<field>
   else if (k.length() > 4 && k[0] == 'l' && k[1] == 'k' && k[2] >= '0' && k[2] <= '4' && k[3] == '_') {
     Look& L = btnLooks[k[2] - '0'];
@@ -1556,6 +1650,11 @@ void handlePanel() {
     buf[len > 0 ? len : 0] = 0;
     String s(buf);
     if (s.indexOf("\"ldHello\"") >= 0)       linkHello(s);
+    else if (s.indexOf("\"result\"") >= 0) {         // a lamp REPLYING to something we sent (never a command for the clock)
+      String from = panelUdp.remoteIP().toString();
+      if (s.indexOf("\"getPilot\"") >= 0 && blinkIp.length() && blinkStep == 0 && from == blinkIp) { blinkSaved = s; blinkNextMs = millis(); }
+      else if (s.indexOf("\"mac\"") >= 0) lampReply(s, from);
+    }
     else if (s.indexOf("\"getPilot\"") >= 0) panelSendState();
     else if (s.indexOf("\"setPilot\"") >= 0) panelSetPilot(s);
     else if (s.indexOf("\"beat\"") >= 0) {               // music: a loudness update ("step":0) or a beat (next color)
@@ -1563,7 +1662,6 @@ void handlePanel() {
       beatLvl = constrain(lvl, 0, 100); beatAtMs = millis();
       if (step) { beatIdx = beatIdx + 1; beatStepMs = millis(); }
     }
-    else if (s.indexOf("\"result\"") >= 0 && s.indexOf("\"mac\"") >= 0) lampReply(s, panelUdp.remoteIP().toString());
     // anything else is ignored
   }
   if (panelSaveDue && millis() - panelLastChange > 1500) {
@@ -1626,6 +1724,10 @@ void handleLamps() {
     int dimDelta = dim - lampDim[idx];
     lampBase[idx] = base; lampDim[idx] = dim;
     lampScene[idx] = scene; lampKey[idx] = key;
+    if (blinkQuietUntil && (int32_t)(millis() - blinkQuietUntil) < 0 && from == blinkLastIp) {
+      if (hasState) lampOn[idx] = on ? 1 : 0;        // its state is already stored above, so no "change" later
+      continue;
+    }
     if (changed) {                                    // Remote monitor: what the lamp now reports
       int ps = s.indexOf("\"params\":");
       String pr = ps >= 0 ? s.substring(ps + 9) : s;
@@ -1679,7 +1781,7 @@ void handleLamps() {
     // a learned button's lamp state -> that button's look
     if (on) {
       for (uint8_t n = 0; n < 5; n++) {
-        if (!triggers[n].valid || !(triggers[n].mask & (1 << idx)) || triggers[n].key[idx] != key) continue;
+        if (!triggerHas(triggers[n], key)) continue;
         if (!(lastTrigSlot == n && now - lastTrigMs < 3000) && btnLooks[n].valid) {
           applyLook(btnLooks[n]);
           Serial.printf("Lamps match remote %s -> clock look\n", n < 4 ? String(n + 1).c_str() : "Night");
@@ -1715,9 +1817,8 @@ void learnTick() {
   uint32_t now = millis();
   if (learnCloseAt && (int32_t)(now - learnCloseAt) >= 0) {
     Trigger& T = triggers[learnSlot];
-    T.valid = 1; T.mask = learnMask;
-    for (uint8_t i = 0; i < MAX_LAMPS; i++) T.key[i] = learnKeys[i];
-    Serial.printf("Learned remote button %d (lamps mask %u)\n", learnSlot < 4 ? learnSlot + 1 : 0, learnMask);
+    for (uint8_t i = 0; i < MAX_LAMPS; i++) if (learnMask & (1 << i)) addTriggerKey(T, learnKeys[i]);   // adds to what was learned before (other setup too)
+    Serial.printf("Learned remote button %d (%s setup lamps added)\n", learnSlot < 4 ? learnSlot + 1 : 0, SETUP_NAME[activeSetup]);
     lastTrigSlot = learnSlot; lastTrigMs = now;     // don't re-trigger from the same press
     learnSlot = -1; learnResult = 1;
     markSave();
@@ -2046,7 +2147,7 @@ details summary{cursor:pointer}
  <div class="card">
   <span class="lbl">WiZ lamps</span>
   <div class="seg" id="setupseg" style="margin:6px 0 8px"><button data-su="0">School</button><button data-su="1">Home</button></div>
-  <div class="mut">Each setup remembers its own lamps (up to 6) and learned remote buttons. Tap a name to rename it. If a lamp moves to a new IP after an outage, type the new one, or tap Find lamps on a home network.</div>
+  <div class="mut">Each setup remembers its own lamps (up to 6). Learned remote buttons are shared: teaching a button in one place adds to it, so the other place keeps working. Tap a name to rename it, and Blink to see which light it is. If a lamp moves to a new IP after an outage, type the new one, or tap Find lamps on a home network.</div>
   <div id="lamps"></div>
   <div class="btns" style="margin-top:8px"><button class="bt" id="newlamp">Add lamp</button><button class="bt" id="scanbtn">Find lamps</button></div>
   <div id="found"></div>
@@ -2114,7 +2215,7 @@ let pending={},timer=null;
 function send(params,now){Object.assign(pending,params);lastTouch=Date.now();if(timer)return;timer=setTimeout(flush,now?0:250);}
 function flush(){
  timer=null;const q=new URLSearchParams(pending).toString();pending={};
- fetch('/set?'+q).then(r=>r.json()).then(st=>{online=true;if(Date.now()-lastTouch>900)apply(st);else{Object.assign(S,{mac:st.mac,ip:st.ip,google:st.google,looks:st.looks,trig:st.trig,learn:st.learn,lstage:st.lstage,lres:st.lres,scenes:st.scenes,timer:st.timer,setup:st.setup,lamps:st.lamps,found:st.found,scan:st.scan,follow:st.follow});status();drawExtra();}})
+ fetch('/set?'+q).then(r=>r.json()).then(st=>{online=true;if(Date.now()-lastTouch>900)apply(st);else{Object.assign(S,{mac:st.mac,ip:st.ip,google:st.google,looks:st.looks,trig:st.trig,learn:st.learn,lstage:st.lstage,lres:st.lres,scenes:st.scenes,timer:st.timer,blink:st.blink,setup:st.setup,lamps:st.lamps,found:st.found,scan:st.scan,follow:st.follow});status();drawExtra();}})
   .catch(()=>{online=false;status();});
 }
 function poll(){if(Date.now()-lastTouch<2000||timer)return;fetch('/state').then(r=>r.json()).then(st=>{online=true;apply(st);}).catch(()=>{online=false;status();});}
@@ -2295,19 +2396,22 @@ function drawExtra(){
  document.querySelectorAll('[data-su]').forEach(b=>b.classList.toggle('on',+b.dataset.su===S.setup));
  const L=$('lamps'),lkey=S.setup+':'+S.lamps.map(l=>l.i).join(',');
  if(L.dataset.k!==lkey){L.dataset.k=lkey;L.innerHTML='';S.lamps.forEach(lp=>{const i=lp.i,r=document.createElement('div');r.className='lrow';
-  r.innerHTML='<span style="flex:1;min-width:0"><input class="in" id="lnm'+i+'" maxlength="20" style="width:100%;font-weight:600" aria-label="Lamp name"><br><span class="mut" id="lh'+i+'"></span></span>'+
-   '<input class="in num" id="lip'+i+'" style="flex:1;max-width:150px" inputmode="decimal" placeholder="IP address" aria-label="Lamp IP address">'+
-   '<button class="bt" id="lrm'+i+'" aria-label="Remove lamp">×</button>';L.appendChild(r);
+  r.style.flexWrap='wrap';r.style.rowGap='6px';
+  r.innerHTML='<input class="in" id="lnm'+i+'" maxlength="20" style="flex:1;min-width:0;font-weight:600" aria-label="Lamp name">'+
+   '<button class="bt" id="lbk'+i+'" aria-label="Blink this lamp">Blink</button><button class="bt" id="lrm'+i+'" aria-label="Remove lamp">×</button>'+
+   '<div style="display:flex;align-items:center;gap:10px;width:100%"><input class="in num" id="lip'+i+'" style="width:150px" inputmode="decimal" placeholder="IP address" aria-label="Lamp IP address"><span class="mut" id="lh'+i+'" style="flex:1;min-width:0"></span></div>';L.appendChild(r);
+  $('lbk'+i).onclick=()=>{const ip=$('lip'+i).value.trim();if(ip)send({blink:ip},1);};
   $('lnm'+i).onchange=e=>send({['ln'+i]:e.target.value.trim()},1);
   $('lip'+i).onchange=e=>send({['l'+i]:e.target.value.trim()},1);
   $('lrm'+i).onclick=()=>{if(confirm('Remove '+$('lnm'+i).value+' from the '+(['School','Home'][S.setup])+' setup?'))send({rmlamp:i},1);};});}
  S.lamps.forEach(lp=>{const i=lp.i;if(document.activeElement!==$('lnm'+i))$('lnm'+i).value=lp.name;if(document.activeElement!==$('lip'+i))$('lip'+i).value=lp.ip;
+  $('lbk'+i).textContent=S.blink&&S.blink===lp.ip?'Blinking…':'Blink';$('lbk'+i).disabled=!lp.ip;
   $('lh'+i).textContent=(lp.ago<0?'not heard yet':'heard '+fmtAgo(lp.ago))+(lp.mac?' · '+lp.mac.toUpperCase().match(/../g).join(':'):'');});
  if(!S.lamps.length)L.innerHTML='<div class="mut" style="padding:8px 0">No lamps in this setup yet. Tap Find lamps or Add lamp.</div>',L.dataset.k='';
  $('newlamp').disabled=S.lamps.length>=6;$('scanbtn').disabled=!!S.scan;$('scanbtn').textContent=S.scan?'Searching…':'Find lamps';
  const F=$('found');F.innerHTML='';(S.found||[]).forEach(f=>{const r=document.createElement('div');r.className='lrow';
-  r.innerHTML='<span>WiZ lamp '+f.ip+'<br><span class="mut">'+(f.mod||'')+' · '+f.mac.toUpperCase().match(/../g).join(':')+'</span></span><button class="bt pri">Add</button>';
-  r.querySelector('button').onclick=()=>send({addlamp:f.ip},1);F.appendChild(r);});
+  r.innerHTML='<span>WiZ lamp '+f.ip+'<br><span class="mut">'+(f.mod||'')+' · '+f.mac.toUpperCase().match(/../g).join(':')+'</span></span><span class="btns" style="flex-wrap:nowrap"><button class="bt">Blink</button><button class="bt pri">Add</button></span>';
+  const bs=r.querySelectorAll('button');bs[0].onclick=()=>send({blink:f.ip},1);bs[1].onclick=()=>send({addlamp:f.ip},1);F.appendChild(r);});
  if(!S.scan&&S.scanned&&!(S.found||[]).length)F.innerHTML='<div class="mut" style="padding:8px 0">No new lamps answered. On school Wi-Fi the search is blocked, so type the IP instead.</div>';
  const fo=$('follow'),fk=S.lamps.map(l=>l.i+l.name).join('|');if(fo.dataset.k!==fk){fo.dataset.k=fk;fo.innerHTML='<option value="-1">Off</option>'+S.lamps.map(l=>'<option value="'+l.i+'">'+l.name+'</option>').join('');}
  if(document.activeElement!==fo)fo.value=S.follow;
@@ -2385,7 +2489,7 @@ void sendState() {
     j += "{\"i\":" + String(i) + ",\"name\":\"" + lampName[i] + "\",\"ip\":\"" + lampIp[i] + "\",\"mac\":\"" + lampMac[i] +
          "\",\"ago\":" + String(ago) + ",\"scene\":" + String(lampScene[i]) + "}";
   }
-  j += "],\"scan\":" + String(scanUntil && !scanQuiet ? 1 : 0) + ",\"found\":[";
+  j += "],\"blink\":\"" + blinkIp + "\",\"scan\":" + String(scanUntil && !scanQuiet ? 1 : 0) + ",\"found\":[";
   bool firstFound = true;
   for (uint8_t f = 0; f < foundN; f++) {
     bool known = false;
@@ -2939,6 +3043,7 @@ void loop() {
   learnTick();
   registerLamps();
   lampScanTick();
+  blinkTick();
   autoFindLamps();
   linkTick();
   handleRemote();

@@ -151,7 +151,7 @@
 
 // --- Firmware version + where automatic updates come from ---
 // Bump FW_VERSION (YYYYMMDD + 2-digit build) for every release posted to firmware/release/.
-const uint32_t FW_VERSION = 2026121103;
+const uint32_t FW_VERSION = 2026121104;
 const char* FW_VERSION_URL = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/version.txt";
 const char* FW_BIN_URL     = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/led_clock_sinric.ino.bin";
 // The ESP32's built-in list of trusted root certificates (used to check GitHub's HTTPS certificate)

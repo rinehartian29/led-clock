@@ -92,7 +92,11 @@
  *   - Every minute it prints a status line to the Serial Monitor, and
  *     http://<clock IP>/diag shows the same info plus why it last restarted.
  *
- * WI-FI UPDATES (no USB cable needed)
+ * WI-FI UPDATES (no USB cable needed), from any computer on the same Wi-Fi
+ *   Arduino IDE (easiest at home): Tools > Port > Network ports > "led-clock"
+ *     then Upload as usual; it asks for the password = UPDATE_PASSWORD.
+ *     (Network ports need discovery, so this works at home, not on school Wi-Fi.)
+ *   Or from a browser on any computer or phone:
  *   1. Arduino IDE: Sketch > Export Compiled Binary.
  *   2. Open http://<clock IP>/update (user "clock", password = UPDATE_PASSWORD).
  *   3. Pick build/.../led_clock_sinric.ino.bin and tap Upload.
@@ -119,6 +123,8 @@
 #include <mbedtls/base64.h>
 #include <ArduinoJson.h>       // already installed with SinricPro
 #include <Update.h>
+#include <ArduinoOTA.h>         // Arduino IDE uploads over Wi-Fi (network port)
+#include <ESPmDNS.h>
 #include <SinricPro.h>
 #include <SinricProLight.h>
 #include <SinricProSwitch.h>
@@ -2894,8 +2900,32 @@ void setup() {
   Serial.printf("Light panel / hub: use %s as the Clock's IP\n", WiFi.localIP().toString().c_str());
   startSinric();
 
+  startArduinoOta();
   startWatchdog();
   xTaskCreatePinnedToCore(renderTask, "leds", 6144, nullptr, 2, nullptr, 1);
+}
+
+// ---------- Arduino IDE network uploads (ArduinoOTA) ----------
+// Shows up in the IDE as Tools > Port > Network ports > "led-clock" on networks that allow
+// discovery (home). Same password as the /update page. Also makes http://led-clock.local work.
+void startArduinoOta() {
+  ArduinoOTA.setHostname("led-clock");
+  ArduinoOTA.setPassword(UPDATE_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    Serial.println("Arduino IDE update: receiving");
+    renderPaused = true;
+    delay(60);
+    showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK);
+  });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) { esp_task_wdt_reset(); });
+  ArduinoOTA.onEnd([]() { Serial.println("Arduino IDE update: done, restarting"); });
+  ArduinoOTA.onError([](ota_error_t e) {
+    Serial.printf("Arduino IDE update failed (error %u), old code keeps running\n", (unsigned)e);
+    renderPaused = false;
+  });
+  ArduinoOTA.begin();
+  MDNS.addService("http", "tcp", 80);
+  Serial.println("Arduino IDE network upload ready: port \"led-clock\" (page: http://led-clock.local)");
 }
 
 void loop() {
@@ -2903,6 +2933,7 @@ void loop() {
   uint32_t started = millis();
 
   server.handleClient();
+  ArduinoOTA.handle();
   handlePanel();
   handleLamps();
   learnTick();

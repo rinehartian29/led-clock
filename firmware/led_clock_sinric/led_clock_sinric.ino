@@ -28,9 +28,9 @@
  *   - Timers: the digits count down (MM:SS); when it ends the clock flashes.
  *   - WiZ remote: the clock follows your WiZ remote two ways:
  *       1. It signs up for change updates from your WiZ lamps (direct IP,
- *          they push "syncPilot" to UDP port 38900). When a lamp switches to
- *          a WiZ scene you mapped, the clock switches to the look you saved.
- *          Optionally it copies one lamp's color and on/off.
+ *          they push "syncPilot" to UDP port 38900). When the lamps change the
+ *          way a learned button makes them change, the clock switches to that
+ *          button's look. Optionally it copies one lamp's color and on/off.
  *       2. It LISTENS (receive only) for the remote's own button presses over
  *          ESP-NOW: On, Off, Night, brighter/dimmer, presets 1-4 -> looks you
  *          saved. It never sends anything over ESP-NOW. If the remote is on a
@@ -1792,14 +1792,7 @@ void handleLamps() {
     }
     if (now < remoteQuietUntil || (lastTrigSlot >= 0 && now - lastTrigMs < 3000)) continue;
 
-    if (sceneChanged && scene > 0) {
-      for (uint8_t i = 0; i < MAX_SCENE_LOOKS; i++)
-        if (sceneLooks[i].look.valid && sceneLooks[i].sceneId == scene) {
-          applyLook(sceneLooks[i].look);
-          Serial.printf("%s switched to WiZ scene %d -> clock look\n", lampName[idx].c_str(), scene);
-          break;
-        }
-    }
+    (void)sceneChanged;                               // (WiZ scene -> clock look was removed from the page)
     if (followLamp == idx) {
       if (hasState && !on) { if (lightOn) { lightOn = false; reportLight = true; markSave(); } }
       else if (scene == 0) {
@@ -2009,6 +2002,19 @@ input[type=color]::-moz-color-swatch{border:0;border-radius:8px}
 .bt.pri{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
 #c2sq{width:42px;height:42px;border-radius:12px;flex:none;border:1px solid var(--edge)}
 .lrow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--edge)}
+#rsub{margin-bottom:2px}
+.rsec[hidden]{display:none}
+.tip summary{color:var(--fg);opacity:.75;font-size:12.5px}.tip[open] summary{margin-bottom:4px}
+.fold{border-top:1px solid var(--edge);padding:2px 0}.fold:first-child{border-top:0}
+.fold>summary{list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;font-weight:600;font-size:14px}
+.fold>summary::-webkit-details-marker{display:none}
+.fold>summary::after{content:"";width:8px;height:8px;border-right:2px solid var(--mut);border-bottom:2px solid var(--mut);transform:rotate(45deg);margin:0 4px 3px 0;flex:none;transition:transform .15s}
+.fold[open]>summary::after{transform:rotate(225deg);margin-bottom:-3px}
+.fold>summary>.mut{margin-left:auto;font-weight:400;text-align:right}
+.fbody{display:flex;flex-direction:column;gap:10px;padding:0 0 12px}
+.bslot>summary{padding:12px 0}
+.sw{width:14px;height:14px;border-radius:50%;flex:none;border:1px solid var(--edge)}
+#monlog{font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;max-height:260px;overflow:auto;background:rgba(0,0,0,.35);border:1px solid var(--edge);border-radius:12px;padding:8px 10px;white-space:pre-wrap;word-break:break-all}
 .lrow:first-child{border-top:0}
 .slot{border-top:1px solid var(--edge);padding:4px 0 8px}.slot:first-child{border-top:0}
 .slot details{background:rgba(0,0,0,.25);border:1px solid var(--edge);border-radius:12px;padding:8px 12px}
@@ -2130,40 +2136,40 @@ details summary{cursor:pointer}
 
 <!-- REMOTE -->
 <section class="panel" id="t-remote" role="tabpanel" hidden>
- <div class="card">
-  <div class="hdr"><span class="lbl">WiZ remote</span><span class="mut" id="rstat"></span></div>
-  <div class="mut">For each button, tap <b>Learn</b> and press that button on your WiZ remote, so the clock knows what your lamps do. Then open <b>What the clock does</b> to pick its mode, color and brightness for that button. You can change that anytime without learning again. If the lamps already show that preset, press a different button before learning.</div>
+ <div class="seg" id="rsub" role="tablist" aria-label="Remote sections"><button data-rs="btn">Buttons</button><button data-rs="lamps">Lamps</button><button data-rs="more">More</button></div>
+
+ <div class="card rsec" id="rs-btn">
+  <div class="hdr"><span class="lbl">Remote buttons</span><span class="mut" id="rstat"></span></div>
+  <details class="mut tip"><summary>How it works</summary>Tap <b>Learn</b>, then press that button on your WiZ remote. The clock remembers what your lamps do for it (at school and at home), then switches to the look you pick under <b>What the clock does</b>. If the lamps already show that preset, press a different button first.</details>
   <div id="learnmsg" class="mut" role="status" style="color:var(--warn)"></div>
   <div id="looks"></div>
  </div>
- <div class="card">
-  <span class="lbl">Lamps on, off and brightness</span>
-  <div class="lrow"><span>When all lamps turn off</span><select class="in" id="offact" aria-label="When all lamps turn off"><option value="0">Clock does nothing</option><option value="1">Turn the clock off</option><option value="2">Switch to the Night look</option></select></div>
-  <div class="lrow"><span>When a lamp turns back on</span><select class="in" id="onact" aria-label="When a lamp turns back on"><option value="0">Clock does nothing</option><option value="1">Turn the clock back on</option></select></div>
-  <div class="lrow"><span>Remote brightness buttons change the clock too</span><button class="tg" id="fdim" aria-label="Remote brightness buttons change the clock"></button></div>
-  <span class="mut">"Off" shows dim red or goes dark, set on the Display tab.</span>
-  <details class="mut"><summary>Direct remote listening (ESP-NOW)</summary><div class="row" style="margin-top:8px"><span id="rlockt"></span><button class="bt" id="rlock">Only this remote</button></div></details>
- </div>
- <div class="card">
-  <span class="lbl">WiZ lamps</span>
-  <div class="seg" id="setupseg" style="margin:6px 0 8px"><button data-su="0">School</button><button data-su="1">Home</button></div>
-  <div class="mut">Each setup remembers its own lamps (up to 6). Learned remote buttons are shared: teaching a button in one place adds to it, so the other place keeps working. Tap a name to rename it, and Blink to see which light it is. If a lamp moves to a new IP after an outage, type the new one, or tap Find lamps on a home network.</div>
+
+ <div class="card rsec" id="rs-lamps" hidden>
+  <div class="hdr"><span class="lbl">WiZ lamps</span><span class="mut">Up to 6 per setup</span></div>
+  <div class="seg" id="setupseg"><button data-su="0">School</button><button data-su="1">Home</button></div>
   <div id="lamps"></div>
-  <div class="btns" style="margin-top:8px"><button class="bt" id="newlamp">Add lamp</button><button class="bt" id="scanbtn">Find lamps</button></div>
+  <div class="btns"><button class="bt" id="newlamp">Add lamp</button><button class="bt" id="scanbtn">Find lamps</button></div>
   <div id="found"></div>
-  <div class="lrow"><span>Copy a lamp's color and on/off</span><select class="in" id="follow"><option value="-1">Off</option></select></div>
+  <details class="mut tip"><summary>Tips</summary>Tap a name to rename it. <b>Blink</b> flashes that lamp so you can see which one it is. If a lamp gets a new IP after an outage, type it in, or tap Find lamps at home (the clock also re-checks every minute there).</details>
  </div>
- <div class="card">
-  <span class="lbl">WiZ scenes</span>
-  <div class="mut">When a lamp switches to this WiZ scene, the clock switches to its current look.</div>
-  <div class="row" style="flex-wrap:nowrap"><select class="in" id="scsel" style="flex:1"></select><button class="bt pri" id="scsave">Save</button></div>
-  <div class="btns" id="sclist"></div>
- </div>
- <div class="card">
-  <span class="lbl">Remote monitor</span>
-  <div class="mut">Turn on Live, then press buttons on your WiZ remote. You'll see the raw packet the remote sends (sender, signal, bytes, decoded button) and what each lamp reports back. If nothing from ESP-NOW shows up, the remote is on a different Wi-Fi channel than the clock; lamp lines still work.</div>
-  <div class="btns" style="margin:8px 0"><button class="bt" id="monlive">Live: off</button><button class="bt" id="monclr">Clear</button></div>
-  <div id="monlog" style="font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;max-height:280px;overflow:auto;background:rgba(0,0,0,.35);border:1px solid var(--edge);border-radius:12px;padding:8px 10px;white-space:pre-wrap;word-break:break-all">Nothing yet.</div>
+
+ <div class="card rsec" id="rs-more" hidden>
+  <details class="fold"><summary><span>When lamps turn on or off</span><span class="mut" id="fsum-onoff"></span></summary><div class="fbody">
+   <div class="lrow"><span>When all lamps turn off</span><select class="in" id="offact" aria-label="When all lamps turn off"><option value="0">Clock does nothing</option><option value="1">Turn the clock off</option><option value="2">Switch to the Night look</option></select></div>
+   <div class="lrow"><span>When a lamp turns back on</span><select class="in" id="onact" aria-label="When a lamp turns back on"><option value="0">Clock does nothing</option><option value="1">Turn the clock back on</option></select></div>
+   <div class="lrow"><span>Remote brightness buttons change the clock too</span><button class="tg" id="fdim" aria-label="Remote brightness buttons change the clock"></button></div>
+   <div class="lrow"><span>Copy a lamp's color and on/off</span><select class="in" id="follow"><option value="-1">Off</option></select></div>
+   <span class="mut">"Off" shows dim red or goes dark, set on the Display tab.</span>
+  </div></details>
+  <details class="fold" id="monfold"><summary><span>Remote monitor</span><span class="mut" id="fsum-mon">See what the remote sends</span></summary><div class="fbody">
+   <div class="mut">Turn on Live and press remote buttons: raw packets the clock hears (sender, signal, bytes, button) and what each lamp reports back.</div>
+   <div class="btns"><button class="bt" id="monlive">Live: off</button><button class="bt" id="monclr">Clear</button></div>
+   <div id="monlog">Nothing yet.</div>
+  </div></details>
+  <details class="fold"><summary><span>Direct remote listening</span><span class="mut" id="fsum-esp"></span></summary><div class="fbody">
+   <div class="row"><span id="rlockt"></span><button class="bt" id="rlock">Only this remote</button></div>
+  </div></details>
  </div>
 </section>
 
@@ -2324,15 +2330,16 @@ $('tflash').onclick=()=>send({flash:1},1);
 const LOOKN=['Button 1','Button 2','Button 3','Button 4','Night'];
 // each button: its learned trigger, plus "what the clock does" (editable anytime)
 const MOPT='<option value="-1">Turn the clock off</option>'+MODES.map((m,j)=>'<option value="'+j+'">'+m[0]+'</option>').join('');
-LOOKN.forEach((n,i)=>{const r=document.createElement('div');r.className='slot';
- r.innerHTML='<div class="lrow" style="border-top:0"><span><b>'+n+'</b><br><span class="mut" id="lks'+i+'"></span></span><span class="btns"><button class="bt" id="lk'+i+'">Learn</button><button class="bt" id="lkc'+i+'">Forget</button></span></div>'+
-  '<details><summary class="mut">What the clock does: <span id="lksum'+i+'"></span></summary><div class="act">'+
-  '<div class="lrow"><span>Mode</span><select class="in" id="lkm'+i+'" aria-label="'+n+' mode">'+MOPT+'</select></div>'+
+LOOKN.forEach((n,i)=>{const r=document.createElement('details');r.className='fold bslot';
+ r.innerHTML='<summary><span class="sw" id="lksw'+i+'"></span><span style="flex:1;min-width:0"><b>'+n+'</b><br><span class="mut" id="lks'+i+'"></span></span><button class="bt" id="lk'+i+'">Learn</button></summary>'+
+  '<div class="fbody">'+
+  '<div class="lrow" style="border-top:0"><span>Mode</span><select class="in" id="lkm'+i+'" aria-label="'+n+' mode">'+MOPT+'</select></div>'+
   '<div class="lrow" id="lkcr'+i+'"><span>Color</span><input type="color" id="lkcol'+i+'" aria-label="'+n+' color"></div>'+
   '<div id="lkbr'+i+'"><div class="row"><label for="lkb'+i+'">Brightness</label><span class="num mut" id="lkbv'+i+'"></span></div><input type="range" min="1" max="100" id="lkb'+i+'"></div>'+
-  '<div class="btns"><button class="bt" id="lku'+i+'">Copy the clock as it is now</button><button class="bt pri" id="lkt'+i+'">Try it</button></div></div></details>';
+  '<div class="btns"><button class="bt" id="lku'+i+'">Copy the clock as it is</button><button class="bt pri" id="lkt'+i+'">Try it</button><button class="bt" id="lkc'+i+'">Forget remote</button></div></div>';
  $('looks').appendChild(r);
  const L=()=>S.lkd[i];
+ $('lk'+i).addEventListener('click',e=>e.preventDefault(),true);
  $('lkc'+i).onclick=()=>{send({cleartrig:i},1);S.trig[i]=0;drawExtra();};
  $('lkm'+i).onchange=e=>{const v=+e.target.value;send({['lk'+i+'_mode']:v},1);if(v<0)L().on=0;else{L().on=1;L().mode=v;}L().v=1;drawExtra();};
  $('lkcol'+i).oninput=e=>{const h=e.target.value.slice(1);Object.assign(L(),{color:h,pd:0,v:1});send({['lk'+i+'_color']:h});drawExtra();};
@@ -2346,10 +2353,13 @@ function fastPoll(){let n=0;const iv=setInterval(()=>{fetch('/state').then(r=>r.
 $('rlock').onclick=()=>{S.rlock=S.rlock?0:1;send({lockremote:S.rlock},1);drawExtra();};
 const WIZ=[['Ocean',1],['Romance',2],['Sunset',3],['Party',4],['Fireplace',5],['Cozy',6],['Forest',7],['Pastel colors',8],['Wake up',9],['Bedtime',10],['Warm white',11],['Daylight',12],['Cool white',13],['Night light',14],['Focus',15],['Relax',16],['True colors',17],['TV time',18],['Plant growth',19],['Spring',20],['Summer',21],['Fall',22],['Deep dive',23],['Jungle',24],['Mojito',25],['Club',26],['Christmas',27],['Halloween',28],['Candlelight',29],['Golden white',30],['Pulse',31],['Steampunk',32]];
 const wizName=id=>(WIZ.find(w=>w[1]==id)||['Scene '+id])[0];
-WIZ.forEach(([n,id])=>{const o=document.createElement('option');o.value=id;o.textContent=n+' ('+id+')';$('scsel').appendChild(o);});
-$('scsave').onclick=()=>{const id=+$('scsel').value;send({scenelook:id},1);if(!S.scenes.includes(id))S.scenes.push(id);drawExtra();};
 $('follow').onchange=e=>{S.follow=+e.target.value;send({follow:S.follow},1);};
 document.querySelectorAll('[data-su]').forEach(b=>b.onclick=()=>{S.setup=+b.dataset.su;S.lamps=[];S.found=[];send({setup:S.setup},1);drawExtra();});
+let rsub='btn';try{rsub=localStorage.getItem('rsub')||'btn';}catch(e){}
+function showRsub(k){rsub=k;document.querySelectorAll('[data-rs]').forEach(b=>{b.classList.toggle('on',b.dataset.rs===k);b.setAttribute('aria-selected',b.dataset.rs===k);});
+ document.querySelectorAll('.rsec').forEach(c=>c.hidden=c.id!=='rs-'+k);try{localStorage.setItem('rsub',k);}catch(e){}}
+document.querySelectorAll('[data-rs]').forEach(b=>b.onclick=()=>showRsub(b.dataset.rs));showRsub(rsub);
+$('monfold').addEventListener('toggle',()=>{if(!$('monfold').open&&monOn)$('monlive').click();});
 $('newlamp').onclick=()=>send({newlamp:1},1);
 // ---- Remote monitor ----
 let monOn=false,monAfter=0,monTimer=null,monRows=[];
@@ -2381,11 +2391,15 @@ function drawExtra(){
   b.textContent=learning?'Cancel':S.trig[i]?'Re-learn':'Learn';b.classList.toggle('has',!!S.trig[i]);b.classList.toggle('pri',learning);
   b.onclick=learning?()=>{send({learn:-1},1);S.learn=-1;drawExtra();}:()=>{S.learn=i;S.lstage=0;S.lres=0;send({learn:i},1);drawExtra();fastPoll();};
   $('lkc'+i).disabled=!S.trig[i];
-  $('lksum'+i).textContent=!L.v?'not set yet (learning uses the clock as it is)':off?'turn off':(MODES[L.mode]||MODES[0])[0]+(L.pd?', digit colors':'')+', '+L.bri+'%';
+  const what=!L.v?'look not set':off?'clock off':(MODES[L.mode]||MODES[0])[0]+(L.pd?', digit colors':'')+' · '+L.bri+'%';
+  if(!learning)$('lks'+i).textContent=(S.trig[i]?'Learned':'Not learned')+' · '+what;
+  $('lksw'+i).style.background=!L.v||off?'transparent':'#'+(L.color||'ff3c00');
   if(document.activeElement!==$('lkm'+i))$('lkm'+i).value=off?-1:(L.mode||0);
   if(document.activeElement!==$('lkcol'+i))$('lkcol'+i).value='#'+(L.color||'ff3c00');
   if(document.activeElement!==$('lkb'+i)){$('lkb'+i).value=L.bri||50;$('lkbv'+i).textContent=(L.bri||50)+'%';}
   $('lkcr'+i).style.opacity=$('lkbr'+i).style.opacity=off?.35:1;});
+ $('fsum-onoff').textContent=['Nothing','Clock off','Night look'][S.offact]||'';
+ $('fsum-esp').textContent=!S.espnow?'Off':S.rlock?'One remote':(S.rmac?'Heard '+S.rmac:'Nothing heard yet');
  if(document.activeElement!==$('offact'))$('offact').value=S.offact;
  if(document.activeElement!==$('onact'))$('onact').value=S.onact;
  $('learnmsg').textContent=S.lres==2?'The lamps didn\'t change within 30 seconds. If they were already showing that preset, press a different button first, then tap Learn again.':'';
@@ -2415,7 +2429,6 @@ function drawExtra(){
  if(!S.scan&&S.scanned&&!(S.found||[]).length)F.innerHTML='<div class="mut" style="padding:8px 0">No new lamps answered. On school Wi-Fi the search is blocked, so type the IP instead.</div>';
  const fo=$('follow'),fk=S.lamps.map(l=>l.i+l.name).join('|');if(fo.dataset.k!==fk){fo.dataset.k=fk;fo.innerHTML='<option value="-1">Off</option>'+S.lamps.map(l=>'<option value="'+l.i+'">'+l.name+'</option>').join('');}
  if(document.activeElement!==fo)fo.value=S.follow;
- $('sclist').innerHTML='';S.scenes.forEach(id=>{const b=document.createElement('button');b.className='bt has';b.textContent=wizName(id)+' ×';b.setAttribute('aria-label','Remove '+wizName(id));b.onclick=()=>{send({rmscene:id},1);S.scenes=S.scenes.filter(x=>x!==id);drawExtra();};$('sclist').appendChild(b);});
 }
 
 function status(){

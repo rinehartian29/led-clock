@@ -12,3 +12,6 @@ firmware/**/build/
 .DS_Store
 Thumbs.db
 *.bak*
+
+# ...except the published release build (used for automatic updates)
+!firmware/release/*.bin

@@ -101,8 +101,9 @@
  * AUTOMATIC UPDATES: every 6 hours (and 3 minutes after starting) the clock
  *   checks firmware/release/ in the GitHub repo. If version.txt there is
  *   newer than FW_VERSION below, it downloads the .bin over HTTPS (checked
- *   against the ESP32's built-in trusted certificates) and installs it while
- *   still showing the time (no "UP"; that only shows for updates you start). Turn
+ *   against the ESP32's built-in trusted certificates) and installs it right
+ *   after a restart, when it has the most free memory. Automatic installs
+ *   wait for 3-5 AM (no "UP"; that only shows when you tap Check now). Turn
  *   it off or "Check now" on the Device tab. Builds posted there contain no
  *   keys: the Sinric keys and update password live in the clock's own flash
  *   (copied there from this sketch the first time it runs).
@@ -131,6 +132,7 @@
 #include <esp_mac.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
 #include <esp_now.h>
 #include <esp_random.h>
 #include <mqtt_client.h>       // ESP-IDF's MQTT client (built into the ESP32 core)
@@ -149,7 +151,7 @@
 
 // --- Firmware version + where automatic updates come from ---
 // Bump FW_VERSION (YYYYMMDD + 2-digit build) for every release posted to firmware/release/.
-const uint32_t FW_VERSION = 2026121102;
+const uint32_t FW_VERSION = 2026121103;
 const char* FW_VERSION_URL = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/version.txt";
 const char* FW_BIN_URL     = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/led_clock_sinric.ino.bin";
 // The ESP32's built-in list of trusted root certificates (used to check GitHub's HTTPS certificate)
@@ -2237,7 +2239,7 @@ details summary{cursor:pointer}
   <a href="/diag"><span>Diagnostics</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
   <div><span class="mut">Firmware</span><span class="num" id="fwv"></span></div>
   <div><span>Install updates automatically<br><span class="mut" id="upds"></span></span><button class="tg" id="aupd" aria-label="Install updates automatically"></button></div>
-  <div><span class="mut">Updates come from GitHub every 6 hours</span><button class="bt" id="updchk">Check now</button></div>
+  <div><span class="mut">Checks GitHub every 6 hours, installs at 3-5 AM</span><button class="bt" id="updchk">Check now</button></div>
   <a href="/update"><span>Update from a file</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
   <a href="/link"><span>Link to Light Deck</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></a>
  </div>
@@ -3078,6 +3080,7 @@ void setup() {
   startWiFi(false);
   WiFi.setSleep(false);                 // no Wi-Fi power save: faster replies, and remote presses aren't missed
   configTzTime(TZ_INFO, NTP_SERVER);
+  installPendingUpdate();               // a waiting update installs here (most free memory)
   startWebServer();
   panelUdp.begin(PANEL_PORT);
   lampUdp.begin(LAMP_PUSH_PORT);
@@ -3095,54 +3098,97 @@ void setup() {
 // discovery (home). Same password as the /update page. Also makes http://led-clock.local work.
 // ---------- Automatic updates from GitHub ----------
 
+// How it installs: when a newer version is found, the clock saves a note and restarts, then
+// downloads and installs it first thing at startup, before Google Home, the remote listener and
+// the display start (that's when it has the most free memory for the secure download).
+// Automatic installs wait for 3-5 AM so you don't see the restart; "Check now" installs right away.
+// If the same version fails 3 times, automatic installs skip it (Check now still tries).
+const uint8_t AUTO_INSTALL_FROM_HOUR = 3, AUTO_INSTALL_TO_HOUR = 5;
+
+bool inInstallWindow() {
+  struct tm t;
+  if (!getLocalTime(&t, 50)) return false;
+  return t.tm_hour >= AUTO_INSTALL_FROM_HOUR && t.tm_hour < AUTO_INSTALL_TO_HOUR;
+}
+
+uint8_t installTries(uint32_t ver) { return prefs.getUInt("upd_tv", 0) == ver ? prefs.getUChar("upd_tn", 0) : 0; }
+
+void scheduleInstall(bool manual) {
+  Serial.printf("Update %lu found: restarting to install it\n", (unsigned long)latestVersion);
+  saveSettings();
+  prefs.putUInt("upd_pend", latestVersion);
+  prefs.putBool("upd_man", manual);
+  prefs.putString("lastwhy", "installing update " + String(latestVersion));
+  if (manual) { renderPaused = true; delay(60); showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK); }
+  delay(300);
+  ESP.restart();
+}
+
+// Only reads version.txt (small); never downloads the firmware here
 void checkForUpdate(bool manual) {
   if (WiFi.status() != WL_CONNECTED) { updStatus = "No Wi-Fi"; return; }
-  NetworkClientSecure client;
-  client.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
-  client.setTimeout(12);
-  HTTPClient http;
-  http.setTimeout(8000);
-  if (!http.begin(client, FW_VERSION_URL)) { updStatus = "Couldn't reach GitHub"; return; }
-  esp_task_wdt_reset();
-  int code = http.GET();
-  String body = code == 200 ? http.getString() : String();
-  http.end();
-  esp_task_wdt_reset();
-  if (code != 200) { updStatus = "Check failed (HTTP " + String(code) + ")"; Serial.println("Update check: " + updStatus); return; }
-  body.trim();
-  latestVersion = strtoul(body.c_str(), nullptr, 10);
-  if (!latestVersion) { updStatus = "Check failed (bad version file)"; return; }
+  uint32_t found = 0;
+  int code = -1;
+  {
+    NetworkClientSecure client;
+    client.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
+    HTTPClient http;
+    http.setTimeout(8000);
+    if (http.begin(client, FW_VERSION_URL)) {
+      esp_task_wdt_reset();
+      code = http.GET();
+      if (code == 200) { String b = http.getString(); b.trim(); found = strtoul(b.c_str(), nullptr, 10); }
+      http.end();
+    }
+    esp_task_wdt_reset();
+  }
+  if (code != 200) { updStatus = "Check failed (" + (code < 0 ? HTTPClient::errorToString(code) : "HTTP " + String(code)) + ")"; Serial.println("Update check: " + updStatus); return; }
+  if (!found) { updStatus = "Check failed (bad version file)"; return; }
+  latestVersion = found;
   if (latestVersion <= FW_VERSION) { updStatus = "Up to date"; Serial.printf("Update check: up to date (%lu)\n", (unsigned long)FW_VERSION); return; }
-  if (!autoUpdate && !manual) { updStatus = "Version " + String(latestVersion) + " available"; return; }
-
-  Serial.printf("Update: installing %lu (running %lu)\n", (unsigned long)latestVersion, (unsigned long)FW_VERSION);
-  updStatus = "Installing " + String(latestVersion) + "...";
-  if (manual) {                                    // "Check now": show UP like other updates
-    renderPaused = true;
-    delay(60);
-    showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK);
-  }                                                // automatic: keep showing the time, restart quietly
-  NetworkClientSecure bin;
-  bin.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
-  bin.setTimeout(20);
-  httpUpdate.rebootOnUpdate(true);
-  httpUpdate.onProgress([](int done, int total) { esp_task_wdt_reset(); });
-  t_httpUpdate_return r = httpUpdate.update(bin, FW_BIN_URL);
-  // only gets here if it failed (success restarts the clock)
-  renderPaused = false;
-  updStatus = "Install failed: " + httpUpdate.getLastErrorString();
-  Serial.println("Update: " + updStatus + " (old code keeps running)");
-  (void)r;
+  if (manual) { scheduleInstall(true); return; }
+  if (!autoUpdate) { updStatus = "Version " + String(latestVersion) + " available"; return; }
+  if (installTries(latestVersion) >= 3) { updStatus = "Version " + String(latestVersion) + " failed 3 times; tap Check now to retry"; return; }
+  if (inInstallWindow()) { scheduleInstall(false); return; }
+  updStatus = "Version " + String(latestVersion) + " installs tonight (3-5 AM)";
 }
 
 void updateTick() {
   uint32_t now = millis();
-  bool due = lastUpdCheckMs ? now - lastUpdCheckMs > 6UL * 3600000UL : now > 180000UL;   // every 6 h, first one 3 min after start
+  // every 6 h (first 3 min after start); while an update is waiting, look every 20 min for the 3-5 AM window
+  uint32_t every = (latestVersion > FW_VERSION && autoUpdate) ? 20UL * 60000UL : 6UL * 3600000UL;
+  bool due = lastUpdCheckMs ? now - lastUpdCheckMs > every : now > 180000UL;
   if (!updCheckNow && !due) return;
   bool manual = updCheckNow;
   updCheckNow = false;
   lastUpdCheckMs = now ? now : 1;
   if (manual || autoUpdate) checkForUpdate(manual);
+}
+
+// Called early in setup(), right after Wi-Fi connects
+void installPendingUpdate() {
+  uint32_t ver = prefs.getUInt("upd_pend", 0);
+  if (!ver) return;
+  bool manual = prefs.getBool("upd_man", false);
+  prefs.remove("upd_pend");                         // cleared first, so a problem can't make it loop
+  if (ver <= FW_VERSION) { updStatus = "Updated to " + String(FW_VERSION); return; }
+  uint8_t tries = installTries(ver) + 1;
+  prefs.putUInt("upd_tv", ver); prefs.putUChar("upd_tn", tries);
+  if (manual) showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK);
+  for (int i = 0; i < 200 && WiFi.status() != WL_CONNECTED; i++) delay(100);   // up to 20 s
+  if (WiFi.status() != WL_CONNECTED) { updStatus = "Install skipped: no Wi-Fi"; FastLED.clear(true); return; }
+  for (int i = 0; i < 150 && time(nullptr) < 1700000000; i++) delay(100);      // the HTTPS check needs the real date
+  Serial.printf("Update: installing %lu (try %u, %u KB free, largest block %u KB)\n", (unsigned long)ver, tries,
+                (unsigned)(ESP.getFreeHeap() / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024));
+  NetworkClientSecure bin;
+  bin.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
+  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.onProgress([](int done, int total) { esp_task_wdt_reset(); });
+  t_httpUpdate_return r = httpUpdate.update(bin, FW_BIN_URL);
+  (void)r;                                           // success restarts the clock; only failures get here
+  updStatus = "Install failed (try " + String(tries) + "): " + httpUpdate.getLastErrorString();
+  Serial.println("Update: " + updStatus + " (old code keeps running)");
+  FastLED.clear(true);
 }
 
 void startArduinoOta() {

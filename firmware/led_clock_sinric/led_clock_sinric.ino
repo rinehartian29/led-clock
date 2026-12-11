@@ -101,7 +101,8 @@
  * AUTOMATIC UPDATES: every 6 hours (and 3 minutes after starting) the clock
  *   checks firmware/release/ in the GitHub repo. If version.txt there is
  *   newer than FW_VERSION below, it downloads the .bin over HTTPS (checked
- *   against the ESP32's built-in trusted certificates) and installs it. Turn
+ *   against the ESP32's built-in trusted certificates) and installs it while
+ *   still showing the time (no "UP"; that only shows for updates you start). Turn
  *   it off or "Check now" on the Device tab. Builds posted there contain no
  *   keys: the Sinric keys and update password live in the clock's own flash
  *   (copied there from this sketch the first time it runs).
@@ -148,7 +149,7 @@
 
 // --- Firmware version + where automatic updates come from ---
 // Bump FW_VERSION (YYYYMMDD + 2-digit build) for every release posted to firmware/release/.
-const uint32_t FW_VERSION = 2026121101;
+const uint32_t FW_VERSION = 2026121102;
 const char* FW_VERSION_URL = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/version.txt";
 const char* FW_BIN_URL     = "https://raw.githubusercontent.com/rinehartian29/led-clock/main/firmware/release/led_clock_sinric.ino.bin";
 // The ESP32's built-in list of trusted root certificates (used to check GitHub's HTTPS certificate)
@@ -3116,9 +3117,11 @@ void checkForUpdate(bool manual) {
 
   Serial.printf("Update: installing %lu (running %lu)\n", (unsigned long)latestVersion, (unsigned long)FW_VERSION);
   updStatus = "Installing " + String(latestVersion) + "...";
-  renderPaused = true;
-  delay(60);
-  showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK);
+  if (manual) {                                    // "Check now": show UP like other updates
+    renderPaused = true;
+    delay(60);
+    showStatus(MASK_BLANK, MASK_U, MASK_P, MASK_BLANK);
+  }                                                // automatic: keep showing the time, restart quietly
   NetworkClientSecure bin;
   bin.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
   bin.setTimeout(20);
